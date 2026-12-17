@@ -156,7 +156,20 @@ bookkeeping keys, …) is left out of the post.
   (it has `ol-path`), and plain text otherwise. Embeds of other notes are
   treated the same way.
 - **Comments:** `%%Obsidian comments%%` and `<!-- HTML comments -->` are
-  removed.
+  removed. A marker inside code does not open or close a comment.
+- **Structured data:** write JSON-LD (for example a FAQPage) as a fenced
+  block at the top level of the note:
+
+  ````md
+  ```json-ld
+  {"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": []}
+  ```
+  ````
+
+  It is published as `<script type="application/ld+json">` with the data
+  re-serialized from `JSON.parse` (`<`, `>` and `&` written as `\u` escapes).
+  Invalid JSON, or a block inside a list, quote or callout, fails the publish.
+  A raw `<script>` tag in a note is still shown as text.
 - **Callouts:** `> [!note] Title` becomes a plain blockquote starting with
   `> **Title**` (or the callout type when there's no title).
 - **Autolinks:** `<https://example.com>` (not supported by MDX) becomes

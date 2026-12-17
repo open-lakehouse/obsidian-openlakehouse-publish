@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import sinon, { match } from "sinon";
 import { CachedMetadata } from "src/interfaces";
-import Publisher from "src/publisher";
+import Publisher, { PublishError } from "src/publisher";
 import GitHubGateway, { parseRepo } from "src/github-gateway";
 import {
   createGatewayStubWithDefaults,
@@ -15,7 +15,7 @@ import {
 } from "./fakes";
 import { FakeGitHub } from "./fake-github";
 import { compileMdx } from "./mdx-compile";
-import { jsonLdScript } from "../src/mdx";
+import { jsonLdScript } from "src/mdx";
 
 const TARGET = "open-lakehouse/openlakehouse-io";
 
@@ -274,39 +274,68 @@ describe("Publisher", () => {
   });
 
   describe("Body transformation", () => {
-    it("re-serializes FAQPage JSON-LD, escapes the prose around it, and the result compiles", async () => {
+    describe("json-ld blocks", () => {
       const data = {
         "@context": "https://schema.org",
         "@type": "FAQPage",
-        mainEntity: [{ "@type": "Question", name: "Is %%x%% a < b {c}?", acceptedAnswer: { "@type": "Answer", text: "Yes." } }],
+        mainEntity: [{ "@type": "Question", name: "Is {a} < b? </script><b>x</b> %%c%% `q`", acceptedAnswer: { text: "Yes ${x}" } }],
       };
-      const json = JSON.stringify(data, null, 2);
-      for (const script of [
-        `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(${json}) }} />`,
-        `<script type="application/ld+json">\n${json}\n</script>`,
-      ]) {
-        const file = note(["---", "title: T", "---", "# Title", "", "Prose {a} < b", "", script, "", script, "", "End {z}"].join("\n"));
-        const out = await publisher.generateMarkdown(file);
-        const emitted = jsonLdScript(data);
-        expect(out).to.equal(["Prose \\{a\\} &lt; b", "", emitted, "", emitted, "", "End \\{z\\}"].join("\n"));
+      const fence = (d: unknown, raw?: string) => ["```json-ld", raw ?? JSON.stringify(d, null, 2), "```"].join("\n");
+      const scriptOf = (out: string) => {
+        const m = /<script type="application\/ld\+json" dangerouslySetInnerHTML=\{\{ __html: ("(?:[^"\\]|\\.)*") \}\} \/>/g;
+        return [...out.matchAll(m)].map((x) => JSON.parse(JSON.parse(x[1])));
+      };
+
+      it("turns a valid block into one script with the parsed data, and the result compiles", async () => {
+        const out = await publisher.generateMarkdown(note(["# Title", "", "Prose {a} < b", "", fence(data), "", "End {z}"].join("\n")));
+        expect(out).to.equal(["Prose \\{a\\} &lt; b", "", jsonLdScript(data), "", "End \\{z\\}"].join("\n"));
+        expect(out).to.not.match(/<\/script|<b>/);
+        expect(scriptOf(out)).to.deep.equal([data]);
         await compileMdx(out);
-      }
-    });
+      });
 
-    it("publishes JSON-LD after a title and paragraph with U+0130, and the result compiles", async () => {
-      const data = { "@type": "FAQPage", name: "\u0130stanbul" };
-      const file = note(["---", "title: \u0130 Title", "---", "# \u0130 Title", "", "\u0130ntro",
-        "", `<script type="application/ld+json">${JSON.stringify(data)}</script>`].join("\n"));
-      const out = await publisher.generateMarkdown(file);
-      expect(out).to.equal(["\u0130ntro", "", jsonLdScript(data)].join("\n"));
-      await compileMdx(out);
-    });
+      it("fails the publish on invalid JSON", async () => {
+        for (const raw of ['{"a": 1,}', "{a: 1}", "", '{"a": {x}}']) {
+          await expect(publisher.generateMarkdown(note(["# Title", "", fence(null, raw)].join("\n"))), raw)
+            .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 3/);
+        }
+      });
 
-    it("escapes an unsupported script as prose, and the result compiles", async () => {
-      const script = '<script type="application/ld+json" title={1 + 1}>{"a": 1}</script>';
-      const out = await publisher.generateMarkdown(note(["# Title", "", script].join("\n")));
-      expect(out).to.not.contain("title={1");
-      await compileMdx(out);
+      it("fails the publish on a block inside a list, quote or callout", async () => {
+        for (const wrap of ["- item\n\n  ", "> ", "> [!note]\n> "]) {
+          const body = fence(data).split("\n").map((l, i) => (i === 0 ? wrap + l : wrap.split("\n").pop() + l)).join("\n");
+          await expect(publisher.generateMarkdown(note(["# Title", "", body].join("\n"))), wrap)
+            .to.be.rejectedWith(PublishError, /must be at the top level/);
+        }
+      });
+
+      it("is untouched by %% comments and backticks next to it, and the prose stays escaped", async () => {
+        const cases = [
+          ["%% a comment before %%", fence(data), "%% and after %% {p}"],
+          ["%% opens before", fence(data), "and closes after %% {p}"],
+          ["Text `q", fence(data), "then {7+7} and ` done"],
+          ["<!-- html before", fence(data), "--> {p} <i>"],
+        ];
+        for (const parts of cases) {
+          const out = await publisher.generateMarkdown(note(["# Title", "", ...parts.flatMap((x) => [x, ""])].join("\n")));
+          expect(out, parts.join(" | ")).to.not.match(/(^|[^\\])\{(7\+7|p)\}/);
+          expect(out, parts.join(" | ")).to.not.contain("<i>");
+          await compileMdx(out);
+        }
+        // a comment that holds the whole block removes it, as Obsidian hides it
+        const hidden = await publisher.generateMarkdown(note(["# Title", "", "%%", fence(data), "%%", "", "After"].join("\n")));
+        expect(hidden).to.equal("After");
+      });
+
+      it("handles two blocks, and other fences stay code", async () => {
+        const other = { "@type": "HowTo", name: "b" };
+        const out = await publisher.generateMarkdown(
+          note(["# Title", "", fence(data), "", "Middle {m}", "", fence(other), "", "```json", '{"x": "{y}"}', "```"].join("\n")),
+        );
+        expect(scriptOf(out)).to.deep.equal([data, other]);
+        expect(out).to.contain('```json\n{"x": "{y}"}\n```');
+        await compileMdx(out);
+      });
     });
 
     it("strips comments, converts callouts, rewrites autolinks and escapes MDX", async () => {

@@ -21,7 +21,7 @@ import {
   deriveExcerpt,
   escapeInstructions,
   escapeMdxText,
-  jsonLdInstructions,
+  jsonLdScript,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -356,9 +356,20 @@ export default class Publisher<TFile extends { path: string }> {
     const bodyStart = fmInfo.exists ? fmInfo.contentStart : 0;
     const analysis = analyzeMarkdown(text, bodyStart);
     const { codeRanges } = analysis;
-    // Structured data is re-serialized from its parsed JSON; no comment stripping or callout rewriting inside it.
-    const jsonLd = jsonLdInstructions(text, bodyStart, codeRanges);
-    const opaque = [...codeRanges, ...jsonLd];
+    // Structured data (T-013): a top-level ```json-ld block becomes one controlled script element. Its body must be
+    // valid JSON; anything else fails the publish rather than shipping a page without its schema.
+    if (analysis.nestedJsonLd.length) {
+      throw new PublishError(
+        `json-ld block on line ${analysis.nestedJsonLd[0].line} must be at the top level, not inside a list, quote or callout`,
+      );
+    }
+    const jsonLd: ReplaceInstruction[] = analysis.jsonLd.map(({ from, to, value, line }) => {
+      try {
+        return { from, to, replaceString: jsonLdScript(JSON.parse(value)) };
+      } catch (e) {
+        throw new PublishError(`Invalid JSON in the json-ld block on line ${line}: ${(e as Error).message}`);
+      }
+    });
 
     const { h1 } = this.generateTitle(file);
     const structural: ReplaceInstruction[] = [
@@ -375,10 +386,10 @@ export default class Publisher<TFile extends { path: string }> {
     const instructions = [
       ...structural,
       ...jsonLd,
-      ...commentInstructions(text, bodyStart, opaque),
+      ...commentInstructions(text, bodyStart, codeRanges),
       ...this.processLinks(file, metadata),
       ...imageInstructions,
-      ...calloutInstructions(text, bodyStart, opaque),
+      ...calloutInstructions(text, bodyStart, codeRanges),
       // indented code -> fenced code, <autolinks> -> [links](…)
       ...analysis.instructions,
     ];

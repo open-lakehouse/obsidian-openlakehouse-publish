@@ -53,49 +53,10 @@ export const applyReplaceInstructions = (
 export const findCodeRanges = (text: string, start = 0): Range[] =>
   analyzeMarkdown(text, start).codeRanges;
 
-// Exactly the two supported openers: a script tag whose only attribute is type="application/ld+json".
-const JSON_LD_ELEMENT_OPEN = /^<script\s+type\s*=\s*(["'])application\/ld\+json\1\s*>/i;
-const JSON_LD_JSX_OPEN =
-  /^<script\s+type\s*=\s*(["'])application\/ld\+json\1\s+dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*JSON\.stringify\(\s*/;
-const JSON_LD_JSX_CLOSE = /^\s*\)\s*\}\}\s*\/>/;
-
-/** End (exclusive) of the JSON object or array starting at `from`, by brackets and double-quoted strings, or -1. */
-const jsonValueEnd = (text: string, from: number) => {
-  if (text[from] !== "{" && text[from] !== "[") {
-    return -1;
-  }
-  let depth = 0;
-  for (let i = from; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') {
-      for (i++; i < text.length && text[i] !== '"'; i++) {
-        if (text[i] === "\\") {
-          i++;
-        }
-      }
-    } else if (c === "{" || c === "[") {
-      depth++;
-    } else if (c === "}" || c === "]") {
-      if (--depth === 0) {
-        return i + 1;
-      }
-    }
-  }
-  return -1;
-};
-
-const parseJson = (source: string): unknown => {
-  try {
-    return JSON.parse(source);
-  } catch {
-    return undefined;
-  }
-};
-
 /**
- * The one JSON-LD form the publisher emits: the data re-serialized from parsed JSON into a single JS string literal,
- * with `<`, `>`, `&` and line separators escaped so the text can't close the script or the MDX expression. No
- * note-supplied JSX or expression reaches the output.
+ * The script element a ```json-ld block becomes: the parsed data serialized again into one JS string literal, with
+ * `<`, `>`, `&` and the line separators written as \u escapes, so the text can't close the script or open an
+ * expression. Nothing from the note reaches the output except that data.
  */
 export const jsonLdScript = (data: unknown) => {
   const json = JSON.stringify(data).replace(
@@ -103,59 +64,6 @@ export const jsonLdScript = (data: unknown) => {
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
   return `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ${JSON.stringify(json)} }} />`;
-};
-
-/**
- * `<script type="application/ld+json">` blocks in prose (structured data such as FAQPage), from `start` and outside
- * `codeRanges`, rewritten to `jsonLdScript`. Accepted sources, and nothing else:
- * - the element `<script type="application/ld+json">JSON</script>`;
- * - the JSX `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(JSON) }} />`;
- * where `type` is the only attribute and JSON is strict JSON (an object or array). The data is parsed, never
- * evaluated. Anything else (other attributes, expressions, child elements, JS object syntax, unterminated blocks)
- * is not matched and gets escaped as prose, which is safe.
- */
-export const jsonLdInstructions = (text: string, start: number, codeRanges: Range[]): ReplaceInstruction[] => {
-  const result: ReplaceInstruction[] = [];
-  // Case-insensitive regexes on the original text, never offsets from toLowerCase(): lowercasing can change the
-  // length of a string (U+0130 becomes two code points), which would shift every offset after it.
-  const opener = /<script/gi;
-  opener.lastIndex = start;
-  for (let m = opener.exec(text); m; m = opener.exec(text)) {
-    const from = m.index;
-    if (inRanges(codeRanges, from)) {
-      continue;
-    }
-    const rest = text.substring(from);
-    let source: string | undefined;
-    let to = -1;
-    const jsx = JSON_LD_JSX_OPEN.exec(rest);
-    const element = jsx ? null : JSON_LD_ELEMENT_OPEN.exec(rest);
-    if (jsx) {
-      const valueFrom = from + jsx[0].length;
-      const valueTo = jsonValueEnd(text, valueFrom);
-      const close = valueTo < 0 ? null : JSON_LD_JSX_CLOSE.exec(text.substring(valueTo));
-      if (close) {
-        source = text.substring(valueFrom, valueTo);
-        to = valueTo + close[0].length;
-      }
-    } else if (element) {
-      const bodyFrom = from + element[0].length;
-      const closer = /<\/script>/gi;
-      closer.lastIndex = bodyFrom;
-      const close = closer.exec(text);
-      if (close) {
-        source = text.substring(bodyFrom, close.index).trim();
-        to = close.index + close[0].length;
-      }
-    }
-    const data = source === undefined || !/^[[{]/.test(source) ? undefined : parseJson(source);
-    if (data === undefined) {
-      continue;
-    }
-    result.push({ from, to, replaceString: jsonLdScript(data) });
-    opener.lastIndex = to;
-  }
-  return result;
 };
 
 /** Escapes characters that MDX would treat as JSX/expression syntax. */
@@ -188,17 +96,25 @@ export const commentInstructions = (
   codeRanges: Range[],
 ): ReplaceInstruction[] => {
   const result: ReplaceInstruction[] = [];
-  const re = /%%[\s\S]*?%%|<!--[\s\S]*?-->/g;
-  re.lastIndex = start;
+  const open = /%%|<!--/g;
+  open.lastIndex = start;
   let match: RegExpExecArray | null;
-  while ((match = re.exec(text))) {
+  while ((match = open.exec(text))) {
     if (inRanges(codeRanges, match.index)) {
-      // Restart just after the opening marker so that a real comment after
-      // the code span is still found.
-      re.lastIndex = match.index + 2;
-      continue;
+      continue; // a marker in code is code
     }
-    const to = match.index + match[0].length;
+    // The comment ends at the first closing marker outside code, as Obsidian reads it: one inside a code block
+    // would leave the rest of that block, unfenced, in the output.
+    const close = match[0] === "%%" ? "%%" : "-->";
+    let at = text.indexOf(close, match.index + match[0].length);
+    while (at >= 0 && inRanges(codeRanges, at)) {
+      at = text.indexOf(close, at + 1);
+    }
+    if (at < 0) {
+      continue; // unterminated: left as prose (escaped)
+    }
+    const to = at + close.length;
+    open.lastIndex = to;
     let from = match.index;
     if (to === text.length || text[to] === "\n") {
       // Don't leave trailing whitespace (it could become a hard line break)
