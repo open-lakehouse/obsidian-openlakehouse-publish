@@ -116,8 +116,12 @@ export const jsonLdScript = (data: unknown) => {
  */
 export const jsonLdInstructions = (text: string, start: number, codeRanges: Range[]): ReplaceInstruction[] => {
   const result: ReplaceInstruction[] = [];
-  const lower = text.toLowerCase();
-  for (let from = lower.indexOf("<script", start); from >= 0; from = lower.indexOf("<script", from + 1)) {
+  // Case-insensitive regexes on the original text, never offsets from toLowerCase(): lowercasing can change the
+  // length of a string (U+0130 becomes two code points), which would shift every offset after it.
+  const opener = /<script/gi;
+  opener.lastIndex = start;
+  for (let m = opener.exec(text); m; m = opener.exec(text)) {
+    const from = m.index;
     if (inRanges(codeRanges, from)) {
       continue;
     }
@@ -136,10 +140,12 @@ export const jsonLdInstructions = (text: string, start: number, codeRanges: Rang
       }
     } else if (element) {
       const bodyFrom = from + element[0].length;
-      const close = lower.indexOf("</script>", bodyFrom);
-      if (close >= 0) {
-        source = text.substring(bodyFrom, close).trim();
-        to = close + "</script>".length;
+      const closer = /<\/script>/gi;
+      closer.lastIndex = bodyFrom;
+      const close = closer.exec(text);
+      if (close) {
+        source = text.substring(bodyFrom, close.index).trim();
+        to = close.index + close[0].length;
       }
     }
     const data = source === undefined || !/^[[{]/.test(source) ? undefined : parseJson(source);
@@ -147,7 +153,7 @@ export const jsonLdInstructions = (text: string, start: number, codeRanges: Rang
       continue;
     }
     result.push({ from, to, replaceString: jsonLdScript(data) });
-    from = to - 1;
+    opener.lastIndex = to;
   }
   return result;
 };

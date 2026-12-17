@@ -123,6 +123,20 @@ describe("MDX helpers", () => {
       expect(JSON.parse(html)).to.deep.equal(data);
     });
 
+    it("keeps offsets right when text before or inside a block changes length when lowercased (U+0130)", () => {
+      const dotted = { name: "\u0130stanbul \u0130" };
+      for (const block of [jsx, element]) {
+        const text = `# \u0130 title\n\n\u0130ntro \u0130\u0130\n\n${block}\n`;
+        const [i, ...rest] = run(text);
+        expect(rest).to.deep.equal([]);
+        expect(text.substring(i.from, i.to)).to.equal(block);
+      }
+      const inside = `\u0130\u0130 <script type="application/ld+json">${JSON.stringify(dotted)}</script> after`;
+      const [i] = run(inside);
+      expect(inside.substring(i.from, i.to)).to.equal(inside.slice(3, -6));
+      expect(i.replaceString).to.equal(jsonLdScript(dotted));
+    });
+
     it("finds several blocks and skips code", () => {
       const text = ["```", jsx, "```", jsx, "", element].join("\n");
       expect(run(text).map((i) => i.from)).to.deep.equal([text.indexOf(jsx, 10), text.indexOf(element)]);

@@ -293,6 +293,15 @@ describe("Publisher", () => {
       }
     });
 
+    it("publishes JSON-LD after a title and paragraph with U+0130, and the result compiles", async () => {
+      const data = { "@type": "FAQPage", name: "\u0130stanbul" };
+      const file = note(["---", "title: \u0130 Title", "---", "# \u0130 Title", "", "\u0130ntro",
+        "", `<script type="application/ld+json">${JSON.stringify(data)}</script>`].join("\n"));
+      const out = await publisher.generateMarkdown(file);
+      expect(out).to.equal(["\u0130ntro", "", jsonLdScript(data)].join("\n"));
+      await compileMdx(out);
+    });
+
     it("escapes an unsupported script as prose, and the result compiles", async () => {
       const script = '<script type="application/ld+json" title={1 + 1}>{"a": 1}</script>';
       const out = await publisher.generateMarkdown(note(["# Title", "", script].join("\n")));
