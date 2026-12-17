@@ -15,6 +15,7 @@ import {
 } from "./fakes";
 import { FakeGitHub } from "./fake-github";
 import { compileMdx } from "./mdx-compile";
+import { jsonLdScript } from "../src/mdx";
 
 const TARGET = "open-lakehouse/openlakehouse-io";
 
@@ -273,18 +274,30 @@ describe("Publisher", () => {
   });
 
   describe("Body transformation", () => {
-    it("passes FAQPage JSON-LD through unchanged while escaping the prose around it", async () => {
-      const script = [
-        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({',
-        '  "@context": "https://schema.org",',
-        '  "@type": "FAQPage",',
-        '  "mainEntity": [{ "@type": "Question", "name": "Is %%x%% a < b {c}?", "acceptedAnswer": { "@type": "Answer", "text": "Yes." } }]',
-        "}) }} />",
-      ].join("\n");
-      const file = note(["# Title", "", "Prose {a} < b", "", script, "", "End {z}"].join("\n"));
-      expect(await publisher.generateMarkdown(file)).to.equal(
-        ["Prose \\{a\\} &lt; b", "", script, "", "End \\{z\\}"].join("\n"),
-      );
+    it("re-serializes FAQPage JSON-LD, escapes the prose around it, and the result compiles", async () => {
+      const data = {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        mainEntity: [{ "@type": "Question", name: "Is %%x%% a < b {c}?", acceptedAnswer: { "@type": "Answer", text: "Yes." } }],
+      };
+      const json = JSON.stringify(data, null, 2);
+      for (const script of [
+        `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(${json}) }} />`,
+        `<script type="application/ld+json">\n${json}\n</script>`,
+      ]) {
+        const file = note(["---", "title: T", "---", "# Title", "", "Prose {a} < b", "", script, "", script, "", "End {z}"].join("\n"));
+        const out = await publisher.generateMarkdown(file);
+        const emitted = jsonLdScript(data);
+        expect(out).to.equal(["Prose \\{a\\} &lt; b", "", emitted, "", emitted, "", "End \\{z\\}"].join("\n"));
+        await compileMdx(out);
+      }
+    });
+
+    it("escapes an unsupported script as prose, and the result compiles", async () => {
+      const script = '<script type="application/ld+json" title={1 + 1}>{"a": 1}</script>';
+      const out = await publisher.generateMarkdown(note(["# Title", "", script].join("\n")));
+      expect(out).to.not.contain("title={1");
+      await compileMdx(out);
     });
 
     it("strips comments, converts callouts, rewrites autolinks and escapes MDX", async () => {

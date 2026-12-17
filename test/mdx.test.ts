@@ -6,7 +6,8 @@ import {
   deriveExcerpt,
   escapeInstructions,
   findCodeRanges,
-  jsonLdRanges,
+  jsonLdInstructions,
+  jsonLdScript,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -84,32 +85,73 @@ describe("MDX helpers", () => {
     });
   });
 
-  describe("jsonLdRanges", () => {
-    const jsx = [
-      '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({',
-      '  "@context": "https://schema.org",',
-      '  "@type": "FAQPage",',
-      '  "mainEntity": [{ "@type": "Question", "name": "Is it {a} > b? </x>", "acceptedAnswer": { "text": "Yes } />" } }]',
-      "}) }} />",
-    ].join("\n");
+  describe("jsonLdInstructions", () => {
+    const data = {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      mainEntity: [{ "@type": "Question", name: "Is it {a} > b? <x/>", acceptedAnswer: { text: "Yes } /> ${x} `y`" } }],
+    };
+    const json = JSON.stringify(data, null, 2);
+    const jsx = `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(${json}) }} />`;
+    const element = `<script type="application/ld+json">\n${json}\n</script>`;
+    const run = (text: string) => jsonLdInstructions(text, 0, findCodeRanges(text));
 
-    it("finds the JSX form, with braces, > and /> inside JSON strings", () => {
-      const text = `Intro {x}\n\n${jsx}\n\nAfter {y}`;
-      const [r] = jsonLdRanges(text, 0, findCodeRanges(text));
-      expect(text.substring(r.from, r.to)).to.equal(jsx);
+    it("rewrites the JSX and element forms to one script built from the parsed data", () => {
+      for (const block of [jsx, element, element.replace(/"application/, "'application").replace(/json"/, "json'")]) {
+        const text = `Intro {x}\n\n${block}\n\nAfter {y}`;
+        const [i, ...rest] = run(text);
+        expect(rest, block).to.deep.equal([]);
+        expect(text.substring(i.from, i.to)).to.equal(block);
+        expect(i.replaceString).to.equal(jsonLdScript(data));
+      }
     });
 
-    it("finds the element form up to </script>", () => {
-      const el = '<script type="application/ld+json">\n{"@type": "FAQPage", "a": "<b>"}\n</script>';
-      const text = `x\n\n${el}\n`;
-      const [r] = jsonLdRanges(text, 0, findCodeRanges(text));
-      expect(text.substring(r.from, r.to)).to.equal(el);
+    it("reads </script> inside a JSON string in the JSX form (the element form ends there, as HTML does)", () => {
+      const tricky = { name: "a </script><script>alert(1)</script> b" };
+      const text = `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(${JSON.stringify(tricky)}) }} />`;
+      expect(run(text).map((i) => i.replaceString)).to.deep.equal([jsonLdScript(tricky)]);
+      expect(jsonLdScript(tricky)).to.not.match(/<\/script/i);
+      expect(run(`<script type="application/ld+json">${JSON.stringify(tricky)}</script>`)).to.deep.equal([]);
     });
 
-    it("ignores code, other scripts and an unterminated block", () => {
-      const text = ["```", jsx, "```", '<script type="text/javascript">{x}</script>',
-                    '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: "x" }'].join("\n");
-      expect(jsonLdRanges(text, 0, findCodeRanges(text))).to.deep.equal([]);
+    it("emits a script whose only expression is a string literal that can't close the script", () => {
+      const out = jsonLdScript(data);
+      const m = /^<script type="application\/ld\+json" dangerouslySetInnerHTML=\{\{ __html: ("(?:[^"\\]|\\.)*") \}\} \/>$/.exec(out);
+      expect(m, out).to.not.equal(null);
+      const html: string = JSON.parse(m![1]);
+      expect(html).to.not.match(/[<>&]/);
+      expect(JSON.parse(html)).to.deep.equal(data);
+    });
+
+    it("finds several blocks and skips code", () => {
+      const text = ["```", jsx, "```", jsx, "", element].join("\n");
+      expect(run(text).map((i) => i.from)).to.deep.equal([text.indexOf(jsx, 10), text.indexOf(element)]);
+    });
+
+    it("rejects every other shape", () => {
+      const rejected = [
+        '<script data-type="application/ld+json">{"a": 1}</script>',
+        '<script type="application/ld+json" title={1 + 1}>{"a": 1}</script>',
+        '<script title="x" type="application/ld+json">{"a": 1}</script>',
+        '<script type="application/ld+json" type="text/javascript">{"a": 1}</script>',
+        '<script type="application/ld+jsonx">{"a": 1}</script>',
+        '<script type="application/ld+json" title={1 + 1} dangerouslySetInnerHTML={{ __html: JSON.stringify({"a": 1}) }} />',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({"a": 1}) }} title={x} />',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({a: 1}) }} />',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({"a": 1}, null, 2) }} />',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({"a": alert(1)}) }} />',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: "x" }} />',
+        '<script type="application/ld+json"><script>{"a": 1}</script>',
+        '<script type="application/ld+json">{"a": 1}<b>x</b></script>',
+        '<script type="application/ld+json">{"a": {x}}</script>',
+        '<script type="application/ld+json">"just a string"</script>',
+        '<script type="text/javascript">{"a": 1}</script>',
+        '<script type="application/ld+json">{"a": 1}',
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({"a": 1}) }}',
+      ];
+      for (const block of rejected) {
+        expect(run(`x\n\n${block}\n`), block).to.deep.equal([]);
+      }
     });
   });
 

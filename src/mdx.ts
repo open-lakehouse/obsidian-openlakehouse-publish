@@ -53,58 +53,103 @@ export const applyReplaceInstructions = (
 export const findCodeRanges = (text: string, start = 0): Range[] =>
   analyzeMarkdown(text, start).codeRanges;
 
-const JSON_LD_OPEN = /<script\b[^>{]*\btype\s*=\s*(["'])application\/ld\+json\1/gi;
+// Exactly the two supported openers: a script tag whose only attribute is type="application/ld+json".
+const JSON_LD_ELEMENT_OPEN = /^<script\s+type\s*=\s*(["'])application\/ld\+json\1\s*>/i;
+const JSON_LD_JSX_OPEN =
+  /^<script\s+type\s*=\s*(["'])application\/ld\+json\1\s+dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*JSON\.stringify\(\s*/;
+const JSON_LD_JSX_CLOSE = /^\s*\)\s*\}\}\s*\/>/;
+
+/** End (exclusive) of the JSON object or array starting at `from`, by brackets and double-quoted strings, or -1. */
+const jsonValueEnd = (text: string, from: number) => {
+  if (text[from] !== "{" && text[from] !== "[") {
+    return -1;
+  }
+  let depth = 0;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) {
+        if (text[i] === "\\") {
+          i++;
+        }
+      }
+    } else if (c === "{" || c === "[") {
+      depth++;
+    } else if (c === "}" || c === "]") {
+      if (--depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+};
+
+const parseJson = (source: string): unknown => {
+  try {
+    return JSON.parse(source);
+  } catch {
+    return undefined;
+  }
+};
 
 /**
- * `<script type="application/ld+json">` blocks in prose (structured data such as FAQPage), found from `start`
- * outside `codeRanges`. MDX must receive them unchanged: escaping their braces or `<` turns the script into visible
- * text. Handles the JSX form `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ... }} />`
- * (braces and string literals tracked, so `}` or `>` inside the JSON do not end the tag) and the element form
- * `<script type="application/ld+json">...</script>`. An unterminated block is left alone (it gets escaped as
- * prose, which is safe).
+ * The one JSON-LD form the publisher emits: the data re-serialized from parsed JSON into a single JS string literal,
+ * with `<`, `>`, `&` and line separators escaped so the text can't close the script or the MDX expression. No
+ * note-supplied JSX or expression reaches the output.
  */
-export const jsonLdRanges = (text: string, start: number, codeRanges: Range[]): Range[] => {
-  const ranges: Range[] = [];
-  JSON_LD_OPEN.lastIndex = start;
-  let m: RegExpExecArray | null;
-  while ((m = JSON_LD_OPEN.exec(text))) {
-    const from = m.index;
+export const jsonLdScript = (data: unknown) => {
+  const json = JSON.stringify(data).replace(
+    /[<>&\u2028\u2029]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ${JSON.stringify(json)} }} />`;
+};
+
+/**
+ * `<script type="application/ld+json">` blocks in prose (structured data such as FAQPage), from `start` and outside
+ * `codeRanges`, rewritten to `jsonLdScript`. Accepted sources, and nothing else:
+ * - the element `<script type="application/ld+json">JSON</script>`;
+ * - the JSX `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(JSON) }} />`;
+ * where `type` is the only attribute and JSON is strict JSON (an object or array). The data is parsed, never
+ * evaluated. Anything else (other attributes, expressions, child elements, JS object syntax, unterminated blocks)
+ * is not matched and gets escaped as prose, which is safe.
+ */
+export const jsonLdInstructions = (text: string, start: number, codeRanges: Range[]): ReplaceInstruction[] => {
+  const result: ReplaceInstruction[] = [];
+  const lower = text.toLowerCase();
+  for (let from = lower.indexOf("<script", start); from >= 0; from = lower.indexOf("<script", from + 1)) {
     if (inRanges(codeRanges, from)) {
       continue;
     }
-    let depth = 0;
-    let quote = "";
-    let end = -1;
-    for (let i = from + m[0].length; i < text.length; i++) {
-      const c = text[i];
-      if (quote) {
-        if (c === "\\") {
-          i++;
-        } else if (c === quote) {
-          quote = "";
-        }
-      } else if (c === '"' || c === "'" || c === "`") {
-        quote = c;
-      } else if (c === "{") {
-        depth++;
-      } else if (c === "}") {
-        depth--;
-      } else if (c === ">" && depth === 0) {
-        if (text[i - 1] === "/") {
-          end = i + 1; // self-closing JSX
-        } else {
-          const close = text.toLowerCase().indexOf("</script>", i + 1);
-          end = close < 0 ? -1 : close + "</script>".length;
-        }
-        break;
+    const rest = text.substring(from);
+    let source: string | undefined;
+    let to = -1;
+    const jsx = JSON_LD_JSX_OPEN.exec(rest);
+    const element = jsx ? null : JSON_LD_ELEMENT_OPEN.exec(rest);
+    if (jsx) {
+      const valueFrom = from + jsx[0].length;
+      const valueTo = jsonValueEnd(text, valueFrom);
+      const close = valueTo < 0 ? null : JSON_LD_JSX_CLOSE.exec(text.substring(valueTo));
+      if (close) {
+        source = text.substring(valueFrom, valueTo);
+        to = valueTo + close[0].length;
+      }
+    } else if (element) {
+      const bodyFrom = from + element[0].length;
+      const close = lower.indexOf("</script>", bodyFrom);
+      if (close >= 0) {
+        source = text.substring(bodyFrom, close).trim();
+        to = close + "</script>".length;
       }
     }
-    if (end > from) {
-      ranges.push({ from, to: end });
-      JSON_LD_OPEN.lastIndex = end;
+    const data = source === undefined || !/^[[{]/.test(source) ? undefined : parseJson(source);
+    if (data === undefined) {
+      continue;
     }
+    result.push({ from, to, replaceString: jsonLdScript(data) });
+    from = to - 1;
   }
-  return ranges;
+  return result;
 };
 
 /** Escapes characters that MDX would treat as JSX/expression syntax. */
