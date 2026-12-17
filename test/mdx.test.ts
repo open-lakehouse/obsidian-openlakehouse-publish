@@ -6,6 +6,7 @@ import {
   deriveExcerpt,
   escapeInstructions,
   findCodeRanges,
+  jsonLdRanges,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -80,6 +81,35 @@ describe("MDX helpers", () => {
         text,
       );
       expect(result).to.equal("\\{a\\}<b>");
+    });
+  });
+
+  describe("jsonLdRanges", () => {
+    const jsx = [
+      '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({',
+      '  "@context": "https://schema.org",',
+      '  "@type": "FAQPage",',
+      '  "mainEntity": [{ "@type": "Question", "name": "Is it {a} > b? </x>", "acceptedAnswer": { "text": "Yes } />" } }]',
+      "}) }} />",
+    ].join("\n");
+
+    it("finds the JSX form, with braces, > and /> inside JSON strings", () => {
+      const text = `Intro {x}\n\n${jsx}\n\nAfter {y}`;
+      const [r] = jsonLdRanges(text, 0, findCodeRanges(text));
+      expect(text.substring(r.from, r.to)).to.equal(jsx);
+    });
+
+    it("finds the element form up to </script>", () => {
+      const el = '<script type="application/ld+json">\n{"@type": "FAQPage", "a": "<b>"}\n</script>';
+      const text = `x\n\n${el}\n`;
+      const [r] = jsonLdRanges(text, 0, findCodeRanges(text));
+      expect(text.substring(r.from, r.to)).to.equal(el);
+    });
+
+    it("ignores code, other scripts and an unterminated block", () => {
+      const text = ["```", jsx, "```", '<script type="text/javascript">{x}</script>',
+                    '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: "x" }'].join("\n");
+      expect(jsonLdRanges(text, 0, findCodeRanges(text))).to.deep.equal([]);
     });
   });
 

@@ -53,6 +53,60 @@ export const applyReplaceInstructions = (
 export const findCodeRanges = (text: string, start = 0): Range[] =>
   analyzeMarkdown(text, start).codeRanges;
 
+const JSON_LD_OPEN = /<script\b[^>{]*\btype\s*=\s*(["'])application\/ld\+json\1/gi;
+
+/**
+ * `<script type="application/ld+json">` blocks in prose (structured data such as FAQPage), found from `start`
+ * outside `codeRanges`. MDX must receive them unchanged: escaping their braces or `<` turns the script into visible
+ * text. Handles the JSX form `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ... }} />`
+ * (braces and string literals tracked, so `}` or `>` inside the JSON do not end the tag) and the element form
+ * `<script type="application/ld+json">...</script>`. An unterminated block is left alone (it gets escaped as
+ * prose, which is safe).
+ */
+export const jsonLdRanges = (text: string, start: number, codeRanges: Range[]): Range[] => {
+  const ranges: Range[] = [];
+  JSON_LD_OPEN.lastIndex = start;
+  let m: RegExpExecArray | null;
+  while ((m = JSON_LD_OPEN.exec(text))) {
+    const from = m.index;
+    if (inRanges(codeRanges, from)) {
+      continue;
+    }
+    let depth = 0;
+    let quote = "";
+    let end = -1;
+    for (let i = from + m[0].length; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === "\\") {
+          i++;
+        } else if (c === quote) {
+          quote = "";
+        }
+      } else if (c === '"' || c === "'" || c === "`") {
+        quote = c;
+      } else if (c === "{") {
+        depth++;
+      } else if (c === "}") {
+        depth--;
+      } else if (c === ">" && depth === 0) {
+        if (text[i - 1] === "/") {
+          end = i + 1; // self-closing JSX
+        } else {
+          const close = text.toLowerCase().indexOf("</script>", i + 1);
+          end = close < 0 ? -1 : close + "</script>".length;
+        }
+        break;
+      }
+    }
+    if (end > from) {
+      ranges.push({ from, to: end });
+      JSON_LD_OPEN.lastIndex = end;
+    }
+  }
+  return ranges;
+};
+
 /** Escapes characters that MDX would treat as JSX/expression syntax. */
 export const escapeMdxText = (text: string) =>
   text.replace(/[{}<]/g, (c) => (c === "<" ? "&lt;" : `\\${c}`));

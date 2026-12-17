@@ -21,6 +21,7 @@ import {
   deriveExcerpt,
   escapeInstructions,
   escapeMdxText,
+  jsonLdRanges,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -355,6 +356,9 @@ export default class Publisher<TFile extends { path: string }> {
     const bodyStart = fmInfo.exists ? fmInfo.contentStart : 0;
     const analysis = analyzeMarkdown(text, bodyStart);
     const { codeRanges } = analysis;
+    // Structured data passes through untouched: no escaping, comment stripping or callout rewriting inside it.
+    const jsonLd = jsonLdRanges(text, bodyStart, codeRanges);
+    const opaque = [...codeRanges, ...jsonLd];
 
     const { h1 } = this.generateTitle(file);
     const structural: ReplaceInstruction[] = [
@@ -370,15 +374,16 @@ export default class Publisher<TFile extends { path: string }> {
     );
     const instructions = [
       ...structural,
-      ...commentInstructions(text, bodyStart, codeRanges),
+      ...commentInstructions(text, bodyStart, opaque),
       ...this.processLinks(file, metadata),
       ...imageInstructions,
-      ...calloutInstructions(text, bodyStart, codeRanges),
+      ...calloutInstructions(text, bodyStart, opaque),
       // indented code -> fenced code, <autolinks> -> [links](…)
       ...analysis.instructions,
     ];
     const protectedRanges: Range[] = [
       ...analysis.protectedRanges,
+      ...jsonLd,
       ...instructions,
     ];
     instructions.push(...escapeInstructions(text, bodyStart, protectedRanges));

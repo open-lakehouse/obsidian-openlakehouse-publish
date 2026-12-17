@@ -273,6 +273,20 @@ describe("Publisher", () => {
   });
 
   describe("Body transformation", () => {
+    it("passes FAQPage JSON-LD through unchanged while escaping the prose around it", async () => {
+      const script = [
+        '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({',
+        '  "@context": "https://schema.org",',
+        '  "@type": "FAQPage",',
+        '  "mainEntity": [{ "@type": "Question", "name": "Is %%x%% a < b {c}?", "acceptedAnswer": { "@type": "Answer", "text": "Yes." } }]',
+        "}) }} />",
+      ].join("\n");
+      const file = note(["# Title", "", "Prose {a} < b", "", script, "", "End {z}"].join("\n"));
+      expect(await publisher.generateMarkdown(file)).to.equal(
+        ["Prose \\{a\\} &lt; b", "", script, "", "End \\{z\\}"].join("\n"),
+      );
+    });
+
     it("strips comments, converts callouts, rewrites autolinks and escapes MDX", async () => {
       const file = note(
         [
