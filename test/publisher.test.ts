@@ -14,7 +14,7 @@ import {
   GatewayStub,
 } from "./fakes";
 import { FakeGitHub } from "./fake-github";
-import { compileMdx } from "./mdx-compile";
+import { compileMdx, foreignMdxNodes } from "./mdx-compile";
 import { jsonLdScript } from "src/mdx";
 
 const TARGET = "open-lakehouse/openlakehouse-io";
@@ -329,7 +329,30 @@ describe("Publisher", () => {
         const half = await publisher.generateMarkdown(note(["# Title", "", "x %% draft", "```", "%%", "rest"].join("\n")));
         expect(half).to.not.contain("draft");
         expect(half).to.not.contain("```");
-        // A comment that crosses a json-ld block is T-091 (protect only applied replacements).
+      });
+
+      it("fails the publish when a comment crosses a block, and line numbers count the frontmatter (T-091)", async () => {
+        // K3: the comment opens before the fence and closes inside it, so the fence is gone
+        const crossed = ["# Title", "", "x %% c", "", "```json-ld", '{"a": "%% y {7+7}"}', "```", "", "{z}"].join("\n");
+        await expect(publisher.generateMarkdown(note(crossed)))
+          .to.be.rejectedWith(PublishError, /json-ld block on line 5: a %% or <!-- comment crosses it/);
+        const withFrontmatter = ["---", "a: 1", "b: 2", "---", "# Title", "", fence(null, "{a: 1}")].join("\n");
+        await expect(publisher.generateMarkdown(note(withFrontmatter, { a: 1, b: 2 })))
+          .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 7/);
+      });
+
+      it("fails the publish on a block before the title heading, which the preamble removal would drop (T-091)", async () => {
+        await expect(publisher.generateMarkdown(note([fence(data), "", "# Title", "", "Body"].join("\n"))))
+          .to.be.rejectedWith(PublishError, /json-ld block on line 1 is not published/);
+      });
+
+      it("skips a block that a comment hides completely, even with invalid JSON (T-091)", async () => {
+        for (const [open, close] of [["%%", "%%"], ["<!--", "-->"]]) {
+          const out = await publisher.generateMarkdown(
+            note(["# Title", "", "Before", "", open, fence(null, "{not json"), close, "", "After {a}"].join("\n")),
+          );
+          expect(out).to.equal("Before\n\nAfter \\{a\\}");
+        }
       });
 
       it("keeps the script out of a paragraph and out of the excerpt when the fence has no blank lines around it", async () => {
@@ -351,6 +374,85 @@ describe("Publisher", () => {
         expect(scriptOf(out)).to.deep.equal([data, other]);
         expect(out).to.contain('```json\n{"x": "{y}"}\n```');
         await compileMdx(out);
+      });
+    });
+
+    describe("note text never reaches MDX as an expression or JSX (T-091)", () => {
+      // Each note puts braces and a tag where a comment, a dropped replacement or a changed parse could leave them
+      // raw. The output must compile and hold no expression or JSX element the publisher did not make itself.
+      const cases: [string, string[], string | null][] = [
+        // A wikilink is replaced and the comment that starts inside it is dropped: now the comment wins
+        ["wikilink crossing a comment", ["# T", "", "[[a %% b]] {7+7} <b>x</b> %% end"], "[[a  end"],
+        // The preamble removal and a comment that crosses the H1
+        ["comment crossing the title heading", ["pre %% x", "# T", "body {7+7} <b>y</b> %% end"], "end"],
+        // A commented-out half fence: the code range of the original text must not protect `rest`
+        ["comment that opens a fence (S2 with braces)", ["# T", "", "x %% draft", "```", "%%", "rest {7+7}"], "x\nrest \\{7+7\\}"],
+        [
+          "comment that closes inside a fence (K1)",
+          ["# T", "", "x %% draft", "```", "%%", "{7+7}", "<script>alert(1)</script>"],
+          "x\n\\{7+7\\}\n&lt;script>alert(1)&lt;/script>",
+        ],
+        [
+          "comment that closes inside a plain sh fence (K1b)",
+          ["# T", "", "x %% c", "", "```sh", "echo %% y {7+7}", "```", "", "z"],
+          "x  y \\{7+7\\}\n```\n\nz",
+        ],
+        ["comment that closes inside inline code (K2)", ["# T", "", "a %% note `x %% {7+7}` b"], "a  \\{7+7\\}` b"],
+        ["HTML comment that closes inside inline code", ["# T", "", "a <!-- c `x --> {7+7}` d"], "a  \\{7+7\\}` d"],
+        // Escaping `<` removes the tag that held a backtick, so the backticks pair differently in MDX
+        ["backtick inside an escaped tag", ["# T", "", '<b title="`">x `{7+7}`'], '&lt;b title="`">x `\\{7+7\\}`'],
+        // The autolink label is prose in MDX
+        ["autolink with braces", ["# T", "", "<https://x.com/{7+7}>"], "[https://x.com/\\{7+7\\}](https://x.com/{7+7})"],
+        // A backslash the author wrote already escapes the character; adding one more would undo it
+        ["backslash before a brace or tag", ["# T", "", "a \\{7+7} b \\\\{1+1} c \\<b>d</b>"], "a \\{7+7\\} b \\\\\\{1+1\\} c \\<b>d&lt;/b>"],
+        ["backslash and an empty template literal", ["# T", "", "a \\{1+`` }`` b"], "a \\{1+`` }`` b"],
+        // An indented line that a removed comment leaves after a paragraph: MDX reads it as prose
+        ["indented line after a removed comment", ["# T", "", "para %% x", "%%", "    {7+7} <b>z</b>"], null],
+      ];
+      for (const [name, lines, expected] of cases) {
+        it(name, async () => {
+          const out = await publisher.generateMarkdown(note(lines.join("\n")));
+          if (expected !== null) {
+            expect(out).to.equal(expected);
+          }
+          expect(await foreignMdxNodes(out)).to.deep.equal([]);
+          await compileMdx(out);
+        });
+      }
+
+      it("keeps the publisher's own elements next to comments, links and images", async () => {
+        const data = { "@type": "FAQPage", name: "{q}" };
+        const file = note(
+          [
+            "# T",
+            "",
+            "![[pic.png]] %% hidden ![[pic.png]] {7+7} %% {a}",
+            "",
+            "```json-ld",
+            JSON.stringify(data),
+            "```",
+            "",
+            "<!-- x --> <img src={evil} /> `{code}`",
+          ].join("\n"),
+        );
+        app.metadataCache.setLinkTarget("pic.png", file.path, image("pic.png"));
+        const out = await publisher.generateMarkdown(file);
+        expect(out).to.equal(
+          [
+            '<img src={img0} alt="pic" />  \\{a\\}',
+            "",
+            jsonLdScript(data),
+            "",
+            " &lt;img src=\\{evil\\} /> `{code}`",
+          ].join("\n"),
+        );
+        expect(await foreignMdxNodes(out)).to.deep.equal([]);
+        await compileMdx(out);
+      });
+
+      it("refuses a note with the private-use characters it uses as placeholders", async () => {
+        await expect(publisher.generateMarkdown(note("# T\n\na \uE0000\uE001 b")))
+          .to.be.rejectedWith(PublishError, /U\+E000 or U\+E001/);
       });
     });
 
@@ -775,6 +877,7 @@ describe("Publisher", () => {
       expect(post.mdx).not.to.contain("aliases");
       expect(post.mdx).not.to.contain("hidden");
       const compiled = await compileMdx(post.mdx);
+      expect(await foreignMdxNodes(post.mdx)).to.deep.equal([]);
       expect(compiled).to.contain('import img0 from "./pic-one.png"');
       expect(compiled).to.contain("https://openlakehouse.io/blog/iceberg/published");
     });

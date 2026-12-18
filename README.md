@@ -156,7 +156,17 @@ bookkeeping keys, …) is left out of the post.
   (it has `ol-path`), and plain text otherwise. Embeds of other notes are
   treated the same way.
 - **Comments:** `%%Obsidian comments%%` and `<!-- HTML comments -->` are
-  removed.
+  removed first, before any other step reads the note. A comment starts only
+  outside code, and it ends at the first closing marker, even if that marker
+  is inside code. If a comment opens or closes a code block or a wikilink,
+  the rest of that code or link is published as escaped text. A wikilink or
+  embed that a comment overlaps is not converted.
+- **Escaping:** `{`, `}` and `<` in prose are escaped, so note text never
+  becomes an MDX expression or JSX element. The publisher parses the result
+  to find the prose, and parses again until nothing is left to escape. A
+  backslash that you write before one of these characters is kept as your
+  escape. Indented lines are escaped as prose, because MDX has no indented
+  code (the publisher converts indented code blocks to fenced blocks first).
 - **Structured data:** write JSON-LD (for example a FAQPage) as a fenced
   block at the top level of the note:
 
@@ -169,6 +179,9 @@ bookkeeping keys, …) is left out of the post.
   It is published as `<script type="application/ld+json">` with the data
   re-serialized from `JSON.parse` (`<`, `>` and `&` written as `\u` escapes).
   Invalid JSON, or a block inside a list, quote or callout, fails the publish.
+  A block before the title heading, or a block that a comment crosses, also
+  fails the publish. A block that a comment hides completely is skipped.
+  Line numbers in these errors count from the top of the file.
   A raw `<script>` tag in a note is still shown as text.
 - **Callouts:** `> [!note] Title` becomes a plain blockquote starting with
   `> **Title**` (or the callout type when there's no title).

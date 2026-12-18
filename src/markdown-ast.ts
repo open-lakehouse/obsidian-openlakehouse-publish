@@ -21,13 +21,18 @@ export type MarkdownAnalysis = {
    */
   protectedRanges: Range[];
   /**
+   * `protectedRanges` without indented code: what MDX itself leaves alone
+   * (MDX has no indented code, so it reads indented lines as prose).
+   */
+  mdxProtectedRanges: Range[];
+  /**
    * Rewrites needed for MDX: indented code -> fenced code (MDX has no
    * indented code), `<https://…>` autolinks -> `[…](…)` (MDX has no
    * autolinks).
    */
   instructions: ReplaceInstruction[];
   images: MarkdownImage[];
-  /** Top-level ```json-ld fenced blocks (structured data), with their raw body */
+  /** Top-level ```json-ld fenced blocks (structured data), with their raw body and file line */
   jsonLd: { from: number; to: number; value: string; line: number }[];
   /** ```json-ld blocks that are not at the top level (inside a list, quote or callout) */
   nestedJsonLd: { line: number }[];
@@ -76,14 +81,20 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
   const result: MarkdownAnalysis = {
     codeRanges: [],
     protectedRanges: [],
+    mdxProtectedRanges: [],
     instructions: [],
     images: [],
     jsonLd: [],
     nestedJsonLd: [],
   };
-  const protect = (from: number, to: number) => {
+  // Line numbers in messages count from the top of the file, frontmatter included
+  const linesBefore = text.substring(0, start).split("\n").length - 1;
+  const protect = (from: number, to: number, inMdx = true) => {
     if (to > from) {
       result.protectedRanges.push({ from, to });
+      if (inMdx) {
+        result.mdxProtectedRanges.push({ from, to });
+      }
     }
   };
 
@@ -96,9 +107,9 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
       switch (node.type) {
         case "code": {
           result.codeRanges.push({ from, to });
-          protect(from, to);
+          protect(from, to, FENCE_START.test(raw));
           if (node.lang?.toLowerCase() === "json-ld" && FENCE_START.test(raw)) {
-            const line = pos?.start.line ?? 0;
+            const line = (pos?.start.line ?? 0) + linesBefore;
             if (depth === 1) {
               result.jsonLd.push({ from, to, value: node.value, line });
             } else {
@@ -170,5 +181,6 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
   visit(tree);
   result.codeRanges.sort((a, b) => a.from - b.from);
   result.protectedRanges.sort((a, b) => a.from - b.from);
+  result.mdxProtectedRanges.sort((a, b) => a.from - b.from);
   return result;
 };

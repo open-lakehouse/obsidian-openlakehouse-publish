@@ -15,18 +15,20 @@ import {
   FrontmatterEntry,
   Range,
   ReplaceInstruction,
+  appliedInstructions,
   applyReplaceInstructions,
   calloutInstructions,
-  commentInstructions,
   deriveExcerpt,
-  escapeInstructions,
+  escapeMdxProse,
   escapeMdxText,
   jsonLdScript,
+  removeComments,
   safeFileName,
   slugify,
   toYamlFrontmatter,
 } from "./mdx";
 import { analyzeMarkdown, MarkdownImage } from "./markdown-ast";
+import type { CachedMetadata as Metadata } from "./interfaces";
 
 export type JsonObject = { [key: string]: Json };
 export type Json = string | number | boolean | null | Json[] | JsonObject;
@@ -247,6 +249,8 @@ export default class Publisher<TFile extends { path: string }> {
     md: CachedMetadata | null,
     markdownImages: MarkdownImage[],
     reservedNames: Set<string>,
+    /** Wraps the generated JSX (generateBody swaps it for a placeholder until escaping is done) */
+    jsx: (element: string) => string = (element) => element,
   ) {
     type Embed = { from: number; to: number; link: string; alt?: string };
     const embeds: Embed[] = (md?.embeds || []).map((e) => ({
@@ -304,7 +308,7 @@ export default class Publisher<TFile extends { path: string }> {
       instructions.push({
         from: embed.from,
         to: embed.to,
-        replaceString: `<img src={${asset.variable}} alt=${jsxString(alt)} />`,
+        replaceString: jsx(`<img src={${asset.variable}} alt=${jsxString(alt)} />`),
       });
     }
     return { instructions, assets };
@@ -351,11 +355,20 @@ export default class Publisher<TFile extends { path: string }> {
 
   private async generateBody(file: TFile, reservedNames: Set<string>) {
     const text = await this.vault.read(file);
+    if (/[\uE000\uE001]/.test(text)) {
+      throw new PublishError("The note contains U+E000 or U+E001, private-use characters the publisher reserves");
+    }
     const metadata = this.app.metadataCache.getFileCache(file);
     const fmInfo = this.getFrontMatterInfo.getFrontMatterInfo(text);
     const bodyStart = fmInfo.exists ? fmInfo.contentStart : 0;
-    const analysis = analyzeMarkdown(text, bodyStart);
+
+    // T-091: comments go first, and everything after works on the comment-free text. A comment can open or close
+    // code, so code ranges from the original text would protect text that is no longer code.
+    const comments = removeComments(text, bodyStart);
+    const src = comments.text;
+    const analysis = analyzeMarkdown(src, bodyStart);
     const { codeRanges } = analysis;
+
     // Structured data (T-013): a top-level ```json-ld block becomes one controlled script element. Its body must be
     // valid JSON; anything else fails the publish rather than shipping a page without its schema.
     if (analysis.nestedJsonLd.length) {
@@ -363,10 +376,14 @@ export default class Publisher<TFile extends { path: string }> {
         `json-ld block on line ${analysis.nestedJsonLd[0].line} must be at the top level, not inside a list, quote or callout`,
       );
     }
-    const jsonLd: ReplaceInstruction[] = analysis.jsonLd.map(({ from, to, value, line }) => {
+    // Generated JSX waits as a placeholder (plain text to the parser) until the prose is escaped, so escaping
+    // judges the text as MDX will read it and never touches the elements.
+    const elements: string[] = [];
+    const jsx = (element: string) => `\uE000${elements.push(element) - 1}\uE001`;
+    const jsonLd = analysis.jsonLd.map(({ from, to, value, line }) => {
       try {
         // Blank lines around it: a fence can interrupt a paragraph, but MDX would make a bare element part of it.
-        return { from, to, replaceString: `\n\n${jsonLdScript(JSON.parse(value))}\n\n` };
+        return { from, to, line, replaceString: `\n\n${jsx(jsonLdScript(JSON.parse(value)))}\n\n` };
       } catch (e) {
         throw new PublishError(`Invalid JSON in the json-ld block on line ${line}: ${(e as Error).message}`);
       }
@@ -376,34 +393,77 @@ export default class Publisher<TFile extends { path: string }> {
     const structural: ReplaceInstruction[] = [
       // The site renders the title from frontmatter. As upstream, anything
       // before the title heading is considered preamble and dropped.
-      { from: 0, to: h1 ? h1.position.end.offset : bodyStart, replaceString: "" },
+      { from: 0, to: h1 ? comments.mapOffset(h1.position.end.offset) : bodyStart, replaceString: "" },
     ];
+    // Obsidian's link and embed positions are offsets into the original text. One that a comment overlaps is
+    // dropped: its text stays and is escaped like any other prose.
+    const srcMetadata = metadata && this.mapPositions(metadata, comments.mapRange);
     const { instructions: imageInstructions, assets } = this.processImages(
       file,
-      metadata,
+      srcMetadata,
       analysis.images,
       reservedNames,
+      jsx,
     );
-    const instructions = [
+    const applied = appliedInstructions([
       ...structural,
       ...jsonLd,
-      ...commentInstructions(text, bodyStart, codeRanges),
-      ...this.processLinks(file, metadata),
+      ...this.processLinks(file, srcMetadata),
       ...imageInstructions,
-      ...calloutInstructions(text, bodyStart, codeRanges),
+      ...calloutInstructions(src, bodyStart, codeRanges),
       // indented code -> fenced code, <autolinks> -> [links](…)
       ...analysis.instructions,
-    ];
-    const protectedRanges: Range[] = [
-      ...analysis.protectedRanges,
-      ...instructions,
-    ];
-    instructions.push(...escapeInstructions(text, bodyStart, protectedRanges));
+    ]);
+    this.checkJsonLdPublished(text, bodyStart, comments, jsonLd, applied);
 
-    const body = applyReplaceInstructions(instructions, text)
+    // Only the applied instructions changed the text. Escaping then parses the result itself, so text left over
+    // from a dropped instruction, or code that lost its fence, is escaped as the prose it now is.
+    const merged = applyReplaceInstructions(applied, src)
       .replace(/\n{3,}/g, "\n\n")
       .trim();
+    const body = escapeMdxProse(merged).replace(/\uE000(\d+)\uE001/g, (_, i: string) => elements[Number(i)]);
     return { body, assets };
+  }
+
+  /** Link and embed positions mapped to the comment-free text; those a comment overlaps are left out */
+  private mapPositions(metadata: Metadata, mapRange: (from: number, to: number) => Range | undefined): Metadata {
+    const map = <T extends { position: { start: { offset: number }; end: { offset: number } } }>(items?: T[]) =>
+      items?.flatMap((item) => {
+        const range = mapRange(item.position.start.offset, item.position.end.offset);
+        return range
+          ? [{ ...item, position: { ...item.position, start: { ...item.position.start, offset: range.from }, end: { ...item.position.end, offset: range.to } } }]
+          : [];
+      });
+    return { ...metadata, links: map(metadata.links), embeds: map(metadata.embeds) };
+  }
+
+  /**
+   * Every top-level json-ld block of the note is published, unless a comment hides all of it. A comment that
+   * crosses one, or a block before the title heading, would otherwise drop the page's schema without a word.
+   */
+  private checkJsonLdPublished(
+    text: string,
+    bodyStart: number,
+    comments: { mapRange: (from: number, to: number) => Range | undefined; removed: Range[] },
+    jsonLd: (ReplaceInstruction & { line: number })[],
+    applied: ReplaceInstruction[],
+  ) {
+    if (!/json-ld/i.test(text)) {
+      return;
+    }
+    for (const block of analyzeMarkdown(text, bodyStart).jsonLd) {
+      if (comments.removed.some((r) => r.from <= block.from && block.to <= r.to)) {
+        continue; // hidden by a comment
+      }
+      const range = comments.mapRange(block.from, block.to);
+      const instruction = range && jsonLd.find((j) => j.from === range.from && j.to === range.to);
+      if (!instruction) {
+        throw new PublishError(`json-ld block on line ${block.line}: a %% or <!-- comment crosses it or changes the code around it`);
+      }
+      if (!applied.includes(instruction)) {
+        throw new PublishError(`json-ld block on line ${block.line} is not published: it is before the title heading or inside another replacement`);
+      }
+    }
   }
 
   private resolveThumbnail(

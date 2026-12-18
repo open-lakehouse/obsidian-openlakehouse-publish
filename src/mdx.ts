@@ -20,6 +20,27 @@ export const inRanges = (ranges: Range[], offset: number) =>
   ranges.some((r) => offset >= r.from && offset < r.to);
 
 /**
+ * The instructions `applyReplaceInstructions` really applies, in order: sorted
+ * by start offset, and an instruction that overlaps one already taken is
+ * dropped. Only these may be trusted to replace their text (T-091).
+ */
+export const appliedInstructions = <T extends ReplaceInstruction>(instructions: T[]): T[] => {
+  const sorted = [...instructions].sort(
+    (a, b) => a.from - b.from || b.to - a.to,
+  );
+  const applied: T[] = [];
+  let lastIndex = 0;
+  for (const instruction of sorted) {
+    if (instruction.from < lastIndex) {
+      continue;
+    }
+    applied.push(instruction);
+    lastIndex = instruction.to;
+  }
+  return applied;
+};
+
+/**
  * Applies a set of replace instructions to `contents`. Instructions are applied
  * in order of their start offset; an instruction that overlaps one already
  * applied (e.g. a link inside a removed comment) is dropped.
@@ -28,15 +49,9 @@ export const applyReplaceInstructions = (
   instructions: ReplaceInstruction[],
   contents: string,
 ) => {
-  const sorted = [...instructions].sort(
-    (a, b) => a.from - b.from || b.to - a.to,
-  );
   const parts: string[] = [];
   let lastIndex = 0;
-  for (const instruction of sorted) {
-    if (instruction.from < lastIndex) {
-      continue;
-    }
+  for (const instruction of appliedInstructions(instructions)) {
     parts.push(contents.substring(lastIndex, instruction.from));
     parts.push(instruction.replaceString);
     lastIndex = instruction.to;
@@ -117,6 +132,128 @@ export const commentInstructions = (
     result.push({ from, to, replaceString: "" });
   }
   return result;
+};
+
+export type CommentFreeText = {
+  /** The text with every comment removed */
+  text: string;
+  /**
+   * Maps `[from, to)` in the original text to the comment-free text, or
+   * returns undefined if a removed comment overlaps it (the replacement it
+   * belongs to must then be dropped).
+   */
+  mapRange: (from: number, to: number) => Range | undefined;
+  /** Maps an offset in the original text to the comment-free text */
+  mapOffset: (offset: number) => number;
+  /** The removed comments, as ranges of the original text */
+  removed: Range[];
+};
+
+/**
+ * Removes `%%` and `<!-- -->` comments from `[start, …)` before anything else
+ * looks at the note (T-091). Code ranges are found again after each pass,
+ * because a removed comment can open or close a code block, and the passes
+ * repeat until no comment is left outside code. Everything after this works on
+ * the comment-free text, so a comment can never leave half of a code range
+ * protected.
+ */
+export const removeComments = (text: string, start: number): CommentFreeText => {
+  let current = text;
+  // origin[i]: the offset in `text` of current[i]
+  let origin = Array.from({ length: text.length }, (_, i) => i);
+  for (;;) {
+    const comments = commentInstructions(current, start, analyzeMarkdown(current, start).codeRanges);
+    if (!comments.length) {
+      break;
+    }
+    const nextOrigin: number[] = [];
+    const parts: string[] = [];
+    let last = 0;
+    const keep = (from: number, to: number) => {
+      parts.push(current.substring(from, to));
+      for (let i = from; i < to; i++) {
+        nextOrigin.push(origin[i]);
+      }
+    };
+    for (const c of appliedInstructions(comments)) {
+      keep(last, c.from);
+      last = c.to;
+    }
+    keep(last, current.length);
+    current = parts.join("");
+    origin = nextOrigin;
+  }
+  // keptBefore[o]: how many characters before offset o of `text` were kept
+  const keptBefore = new Array<number>(text.length + 1).fill(0);
+  const kept = new Uint8Array(text.length);
+  for (const o of origin) {
+    kept[o] = 1;
+  }
+  const removed: Range[] = [];
+  for (let o = 0; o < text.length; o++) {
+    keptBefore[o + 1] = keptBefore[o] + kept[o];
+    if (!kept[o]) {
+      const prev = removed[removed.length - 1];
+      if (prev && prev.to === o) {
+        prev.to = o + 1;
+      } else {
+        removed.push({ from: o, to: o + 1 });
+      }
+    }
+  }
+  const clamp = (o: number) => Math.max(0, Math.min(text.length, o));
+  const mapOffset = (offset: number) => keptBefore[clamp(offset)];
+  const mapRange = (from: number, to: number) => {
+    const [f, t] = [clamp(from), clamp(to)];
+    const removedInside = t - keptBefore[t] - (f - keptBefore[f]);
+    return removedInside > 0 ? undefined : { from: keptBefore[f], to: keptBefore[t] };
+  };
+  return { text: current, mapRange, mapOffset, removed };
+};
+
+/** Number of backslashes right before `offset` that are not protected */
+const escapingBackslashes = (text: string, offset: number, isProtected: Uint8Array) => {
+  let n = 0;
+  for (let i = offset - 1; i >= 0 && text[i] === "\\" && !isProtected[i]; i--) {
+    n++;
+  }
+  return n;
+};
+
+/**
+ * Escapes `{`, `}` and `<` wherever MDX would read them as an expression or
+ * JSX, judged by parsing the text that is actually emitted (T-091).
+ *
+ * - Code and link destinations are left alone, but indented code is not: MDX
+ *   has no indented code (it was fenced before this runs).
+ * - A character after an odd number of backslashes is already escaped.
+ * - Escaping `<` can change how the line parses (an HTML tag that held a
+ *   backtick is gone, so the backticks pair differently), so the text is
+ *   parsed again until a pass finds nothing left to escape.
+ */
+export const escapeMdxProse = (text: string): string => {
+  for (let pass = 0; pass < 100; pass++) {
+    const isProtected = new Uint8Array(text.length);
+    for (const r of analyzeMarkdown(text, 0).mdxProtectedRanges) {
+      isProtected.fill(1, r.from, r.to);
+    }
+    const escapes: ReplaceInstruction[] = [];
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (
+        (c === "{" || c === "}" || c === "<") &&
+        !isProtected[i] &&
+        escapingBackslashes(text, i, isProtected) % 2 === 0
+      ) {
+        escapes.push({ from: i, to: i + 1, replaceString: escapeMdxText(c) });
+      }
+    }
+    if (!escapes.length) {
+      return text;
+    }
+    text = applyReplaceInstructions(escapes, text);
+  }
+  throw new Error("MDX escaping did not settle after 100 passes");
 };
 
 const capitalize = (s: string) =>

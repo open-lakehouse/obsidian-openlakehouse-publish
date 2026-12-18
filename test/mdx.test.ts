@@ -1,11 +1,14 @@
 import { expect } from "chai";
 import {
+  appliedInstructions,
   applyReplaceInstructions,
   calloutInstructions,
   commentInstructions,
   deriveExcerpt,
   escapeInstructions,
+  escapeMdxProse,
   findCodeRanges,
+  removeComments,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -99,6 +102,76 @@ describe("MDX helpers", () => {
       expect(apply(text, commentInstructions)).to.equal(
         "`%%not a comment%%` and\n```\n%%x%%\n```\nbut  is",
       );
+    });
+  });
+
+  describe("appliedInstructions", () => {
+    it("returns what applyReplaceInstructions applies, in order, without the overlapping ones", () => {
+        const a = { from: 0, to: 5, replaceString: "A" };
+        const inside = { from: 2, to: 3, replaceString: "x" };
+        const crossing = { from: 4, to: 8, replaceString: "y" };
+        const b = { from: 8, to: 9, replaceString: "B" };
+        expect(appliedInstructions([b, crossing, inside, a])).to.deep.equal([a, b]);
+        expect(applyReplaceInstructions([b, crossing, inside, a], "0123456789")).to.equal("A567B9");
+    });
+  });
+
+  describe("removeComments (T-091)", () => {
+    it("removes comments and maps ranges and offsets to the comment-free text", () => {
+      const text = "ab %%c%% de <!--f--> g";
+      const r = removeComments(text, 0);
+      expect(r.text).to.equal("ab  de  g");
+      expect(r.removed).to.deep.equal([{ from: 3, to: 8 }, { from: 12, to: 20 }]);
+      const de = text.indexOf("de");
+      expect(r.mapRange(de, de + 2)).to.deep.equal({ from: 4, to: 6 });
+      expect(r.text.substring(4, 6)).to.equal("de");
+      // a range a comment overlaps has no image in the new text
+      expect(r.mapRange(0, 5)).to.equal(undefined);
+      expect(r.mapRange(text.indexOf("<!--"), text.length)).to.equal(undefined);
+      // an offset inside a comment maps to where the comment was
+      expect(r.mapOffset(5)).to.equal(3);
+      expect(r.mapOffset(text.length)).to.equal(r.text.length);
+    });
+
+    it("finds code again after a comment that opens or closes a fence", () => {
+      // `%%b%%` is inside the fence at first. The first comment closes inside the fence and takes its opener
+      // with it, so on the second pass `%%b%%` is prose and a comment too.
+      const r = removeComments("%%\n```\n%%\n%%b%% y\n```", 0);
+      expect(r.text).to.equal("\n y\n```");
+    });
+
+    it("keeps comments inside code and text before start", () => {
+      const text = "%%fm%%\n`%%a%%` %%b%%\n```\n%%c%%\n```";
+      expect(removeComments(text, 7).text).to.equal("%%fm%%\n`%%a%%`\n```\n%%c%%\n```");
+    });
+  });
+
+  describe("escapeMdxProse (T-091)", () => {
+    it("escapes prose by the parse of the text itself, and leaves code and destinations alone", () => {
+      expect(escapeMdxProse("a {b} <c> `{d} <e>` [f](https://x/{g})\n\n```\n{h}\n```")).to.equal(
+        "a \\{b\\} &lt;c> `{d} <e>` [f](https://x/{g})\n\n```\n{h}\n```",
+      );
+    });
+
+    it("treats indented code as prose, as MDX does", () => {
+      expect(escapeMdxProse("# T\n\n    {x} <y>")).to.equal("# T\n\n    \\{x\\} &lt;y>");
+    });
+
+    it("leaves a character after an odd number of backslashes, and escapes after an even number", () => {
+      expect(escapeMdxProse("\\{a\\} \\\\{b\\\\} \\<c")).to.equal("\\{a\\} \\\\\\{b\\\\\\} \\<c");
+      // a backslash inside code does not escape the brace after it
+      expect(escapeMdxProse("`a\\`{b}")).to.equal("`a\\`\\{b\\}");
+    });
+
+    it("parses again after escaping a tag changes how the backticks pair", () => {
+      expect(escapeMdxProse('<b title="`">x `{7+7}`')).to.equal('&lt;b title="`">x `\\{7+7\\}`');
+    });
+
+    it("is stable: escaping its own output changes nothing", () => {
+      for (const t of ["a {b} <c>", '<b title="`">x `{7+7}`', "\\{a} \\\\{b}", "    {x}"]) {
+        const once = escapeMdxProse(t);
+        expect(escapeMdxProse(once), t).to.equal(once);
+      }
     });
   });
 
