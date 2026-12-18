@@ -21,11 +21,6 @@ export type MarkdownAnalysis = {
    */
   protectedRanges: Range[];
   /**
-   * `protectedRanges` without indented code: what MDX itself leaves alone
-   * (MDX has no indented code, so it reads indented lines as prose).
-   */
-  mdxProtectedRanges: Range[];
-  /**
    * Rewrites needed for MDX: indented code -> fenced code (MDX has no
    * indented code), `<https://…>` autolinks -> `[…](…)` (MDX has no
    * autolinks).
@@ -35,8 +30,20 @@ export type MarkdownAnalysis = {
   /** Top-level ```json-ld fenced blocks (structured data), with their raw body and file line */
   jsonLd: { from: number; to: number; value: string; line: number }[];
   /** ```json-ld blocks that are not at the top level (inside a list, quote or callout) */
-  nestedJsonLd: { line: number }[];
+  nestedJsonLd: { from: number; line: number }[];
 };
+
+export type AnalyzeOptions = {
+  /**
+   * Parse with MDX's rules instead of Obsidian's: no indented code, no HTML and no autolinks (what
+   * `micromark-extension-mdx-md` turns off in @mdx-js/mdx). A fence can then have any indent, and `<` opens
+   * nothing, so code is found exactly where MDX finds it (T-091 r2).
+   */
+  mdx?: boolean;
+};
+
+/** The CommonMark constructs that MDX turns off (micromark-extension-mdx-md 2.0.0) */
+const MDX_DISABLED = { disable: { null: ["autolink", "codeIndented", "htmlFlow", "htmlText"] } };
 
 const FENCE_START = /^ {0,3}(`{3,}|~{3,})/;
 
@@ -72,16 +79,15 @@ const longestRun = (s: string, c: string) =>
  * Parses `text` from `start` as CommonMark + GFM (what Obsidian renders) and
  * reports where code, links and images are, with offsets into `text`.
  */
-export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
+export const analyzeMarkdown = (text: string, start = 0, options: AnalyzeOptions = {}): MarkdownAnalysis => {
   const source = text.substring(start);
   const tree = fromMarkdown(source, {
-    extensions: [gfm()],
+    extensions: options.mdx ? [gfm(), MDX_DISABLED] : [gfm()],
     mdastExtensions: [gfmFromMarkdown()],
   });
   const result: MarkdownAnalysis = {
     codeRanges: [],
     protectedRanges: [],
-    mdxProtectedRanges: [],
     instructions: [],
     images: [],
     jsonLd: [],
@@ -89,12 +95,9 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
   };
   // Line numbers in messages count from the top of the file, frontmatter included
   const linesBefore = text.substring(0, start).split("\n").length - 1;
-  const protect = (from: number, to: number, inMdx = true) => {
+  const protect = (from: number, to: number) => {
     if (to > from) {
       result.protectedRanges.push({ from, to });
-      if (inMdx) {
-        result.mdxProtectedRanges.push({ from, to });
-      }
     }
   };
 
@@ -107,13 +110,16 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
       switch (node.type) {
         case "code": {
           result.codeRanges.push({ from, to });
-          protect(from, to, FENCE_START.test(raw));
+          protect(from, to);
+          if (options.mdx) {
+            return; // in MDX every code block is fenced (and can have any indent)
+          }
           if (node.lang?.toLowerCase() === "json-ld" && FENCE_START.test(raw)) {
             const line = (pos?.start.line ?? 0) + linesBefore;
             if (depth === 1) {
               result.jsonLd.push({ from, to, value: node.value, line });
             } else {
-              result.nestedJsonLd.push({ line });
+              result.nestedJsonLd.push({ from, line });
             }
             return;
           }
@@ -181,6 +187,5 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
   visit(tree);
   result.codeRanges.sort((a, b) => a.from - b.from);
   result.protectedRanges.sort((a, b) => a.from - b.from);
-  result.mdxProtectedRanges.sort((a, b) => a.from - b.from);
   return result;
 };

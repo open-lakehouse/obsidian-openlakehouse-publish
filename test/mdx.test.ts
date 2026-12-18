@@ -1,4 +1,5 @@
 import { expect } from "chai";
+import { foreignMdxNodes } from "./mdx-compile";
 import {
   appliedInstructions,
   applyReplaceInstructions,
@@ -163,8 +164,35 @@ describe("MDX helpers", () => {
       expect(escapeMdxProse("`a\\`{b}")).to.equal("`a\\`\\{b\\}");
     });
 
-    it("parses again after escaping a tag changes how the backticks pair", () => {
+    it("pairs backticks as MDX does, where a tag never holds one", () => {
       expect(escapeMdxProse('<b title="`">x `{7+7}`')).to.equal('&lt;b title="`">x `\\{7+7\\}`');
+      expect(escapeMdxProse('<b title="`">x {a} `y`')).to.equal('&lt;b title="`">x {a} `y`');
+    });
+
+    it("pairs fences as MDX does: any indent, and an indented fence interrupts a paragraph (Q2 r1 #1)", () => {
+      for (const sep of ["\n", "\n\n"]) {
+        for (const [open, close] of [["    ```", "```"], ["     ~~~", "~~~"], ["\t```", "```"]]) {
+          const t = `para${sep}${open}\ntext\n${close}\n{7+7}\n<script>alert(1)</script>\n${close}`;
+          expect(escapeMdxProse(t), JSON.stringify(t)).to.equal(
+            `para${sep}${open}\ntext\n${close}\n\\{7+7\\}\n&lt;script>alert(1)&lt;/script>\n${close}`,
+          );
+        }
+      }
+    });
+
+    it("reads an HTML line as prose, so the code after it stays as written (Q2 r1 #2)", async () => {
+      expect(escapeMdxProse("<div>\n```js\nconst a = {b: 1};\n```")).to.equal("&lt;div>\n```js\nconst a = {b: 1};\n```");
+      // No autolinks in MDX: `<` is prose, and the GFM literal URL after it (braces included) is left as it is
+      const out = escapeMdxProse("<https://x/{y}>");
+      expect(out).to.equal("&lt;https://x/{y}>");
+      expect(await foreignMdxNodes(out)).to.deep.equal([]);
+    });
+
+    it("escapes import and export at the start of a line, where MDX reads ESM (T-091 r2)", async () => {
+      const out = escapeMdxProse("export const a = 1\n\nimport x from 'y'\n  export b\n`export c`\nexports");
+      expect(out).to.equal("&#x65;xport const a = 1\n\n&#x69;mport x from 'y'\n  export b\n`export c`\nexports");
+      expect(await foreignMdxNodes(out)).to.deep.equal([]);
+      expect(deriveExcerpt(out)).to.equal("export const a = 1");
     });
 
     it("is stable: escaping its own output changes nothing", () => {
@@ -185,7 +213,7 @@ describe("MDX helpers", () => {
     it("uses the callout type as title when none is given, and handles fold markers", () => {
       expect(apply("> [!NOTE]-\n> Body", calloutInstructions)).to.equal("> **Note**\n> Body");
       expect(apply("> [!tip]+ Tip {1}\n> Body", calloutInstructions)).to.equal(
-        "> **Tip \\{1\\}**\n> Body",
+        "> **Tip {1}**\n> Body",
       );
     });
 

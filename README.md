@@ -163,7 +163,11 @@ bookkeeping keys, …) is left out of the post.
   embed that a comment overlaps is not converted.
 - **Escaping:** `{`, `}` and `<` in prose are escaped, so note text never
   becomes an MDX expression or JSX element. The publisher parses the result
-  to find the prose, and parses again until nothing is left to escape. A
+  with MDX's own rules to find the prose: no indented code, no HTML and no
+  autolinks, and a code fence can have any indent. A line that starts with
+  `import` or `export` gets a character reference for its first letter
+  (`&#x69;mport`, `&#x65;xport`), so MDX never reads it as code. The result
+  is parsed again to check it; if the check fails, the publish fails. A
   backslash that you write before one of these characters is kept as your
   escape. Indented lines are escaped as prose, because MDX has no indented
   code (the publisher converts indented code blocks to fenced blocks first).
@@ -181,7 +185,8 @@ bookkeeping keys, …) is left out of the post.
   Invalid JSON, or a block inside a list, quote or callout, fails the publish.
   A block before the title heading, or a block that a comment crosses, also
   fails the publish. A block that a comment hides completely is skipped.
-  Line numbers in these errors count from the top of the file.
+  Line numbers in these errors count from the top of the file, frontmatter
+  and removed comments included.
   A raw `<script>` tag in a note is still shown as text.
 - **Callouts:** `> [!note] Title` becomes a plain blockquote starting with
   `> **Title**` (or the callout type when there's no title).
@@ -190,8 +195,8 @@ bookkeeping keys, …) is left out of the post.
 - **Indented code blocks** (not supported by MDX) are converted to fenced code
   blocks with their contents unchanged, also inside lists and blockquotes.
 - **MDX escaping:** `{`, `}` and `<` in prose are escaped (`\{`, `\}`,
-  `&lt;`), so a note that happens to contain them still compiles. The note is
-  parsed as CommonMark + GFM (like Obsidian renders it), and code (including
+  `&lt;`), so a note that happens to contain them still compiles. The emitted
+  text is parsed with MDX's rules (see Escaping above), and code (including
   fences nested in lists and blockquotes), inline code, link and image
   destinations, reference definitions and bare URLs are left untouched. This also means raw HTML/JSX
   in a note is shown as text rather than rendered.

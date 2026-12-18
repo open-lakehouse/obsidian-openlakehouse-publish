@@ -20,7 +20,6 @@ import {
   calloutInstructions,
   deriveExcerpt,
   escapeMdxProse,
-  escapeMdxText,
   jsonLdScript,
   removeComments,
   safeFileName,
@@ -229,7 +228,8 @@ export default class Publisher<TFile extends { path: string }> {
     return links.map((link) => {
       const targetFile = this.resolveFile(link.link, file);
       const url = targetFile && this.siteUrlFor(targetFile);
-      const displayText = escapeMdxText(link.displayText || link.link);
+      // Raw: escapeMdxProse escapes the emitted text once (T-091 r2)
+      const displayText = link.displayText || link.link;
       return {
         from: link.position.start.offset,
         to: link.position.end.offset,
@@ -279,7 +279,7 @@ export default class Publisher<TFile extends { path: string }> {
       if (!isImagePath(embed.link) && !(target && isImagePath(target.path))) {
         // Non-image embed (e.g. a note transclusion): treat it like a link
         const url = target && this.siteUrlFor(target);
-        const text = escapeMdxText(embed.alt || linkPath(embed.link));
+        const text = embed.alt || linkPath(embed.link);
         instructions.push({
           from: embed.from,
           to: embed.to,
@@ -355,9 +355,15 @@ export default class Publisher<TFile extends { path: string }> {
 
   private async generateBody(file: TFile, reservedNames: Set<string>) {
     const text = await this.vault.read(file);
-    if (/[\uE000\uE001]/.test(text)) {
-      throw new PublishError("The note contains U+E000 or U+E001, private-use characters the publisher reserves");
+    // Two private-use characters that are not in the note mark the generated JSX until escaping is done
+    let mark = 0xe000;
+    while (mark < 0xf8ff && (text.includes(String.fromCharCode(mark)) || text.includes(String.fromCharCode(mark + 1)))) {
+      mark += 2;
     }
+    if (mark >= 0xf8ff) {
+      throw new PublishError("The note uses every private-use character pair the publisher could reserve");
+    }
+    const [open, close] = [String.fromCharCode(mark), String.fromCharCode(mark + 1)];
     const metadata = this.app.metadataCache.getFileCache(file);
     const fmInfo = this.getFrontMatterInfo.getFrontMatterInfo(text);
     const bodyStart = fmInfo.exists ? fmInfo.contentStart : 0;
@@ -368,19 +374,23 @@ export default class Publisher<TFile extends { path: string }> {
     const src = comments.text;
     const analysis = analyzeMarkdown(src, bodyStart);
     const { codeRanges } = analysis;
+    // Messages give the line in the note as written (frontmatter and removed comments included)
+    const fileLine = (srcOffset: number) =>
+      text.substring(0, comments.originalOffset(srcOffset)).split("\n").length;
 
     // Structured data (T-013): a top-level ```json-ld block becomes one controlled script element. Its body must be
     // valid JSON; anything else fails the publish rather than shipping a page without its schema.
     if (analysis.nestedJsonLd.length) {
       throw new PublishError(
-        `json-ld block on line ${analysis.nestedJsonLd[0].line} must be at the top level, not inside a list, quote or callout`,
+        `json-ld block on line ${fileLine(analysis.nestedJsonLd[0].from)} must be at the top level, not inside a list, quote or callout`,
       );
     }
     // Generated JSX waits as a placeholder (plain text to the parser) until the prose is escaped, so escaping
     // judges the text as MDX will read it and never touches the elements.
     const elements: string[] = [];
-    const jsx = (element: string) => `\uE000${elements.push(element) - 1}\uE001`;
-    const jsonLd = analysis.jsonLd.map(({ from, to, value, line }) => {
+    const jsx = (element: string) => `${open}${elements.push(element) - 1}${close}`;
+    const jsonLd = analysis.jsonLd.map(({ from, to, value }) => {
+      const line = fileLine(from);
       try {
         // Blank lines around it: a fence can interrupt a paragraph, but MDX would make a bare element part of it.
         return { from, to, line, replaceString: `\n\n${jsx(jsonLdScript(JSON.parse(value)))}\n\n` };
@@ -421,7 +431,10 @@ export default class Publisher<TFile extends { path: string }> {
     const merged = applyReplaceInstructions(applied, src)
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    const body = escapeMdxProse(merged).replace(/\uE000(\d+)\uE001/g, (_, i: string) => elements[Number(i)]);
+    const body = escapeMdxProse(merged).replace(
+      new RegExp(`${open}(\\d+)${close}`, "g"),
+      (_, i: string) => elements[Number(i)],
+    );
     return { body, assets };
   }
 

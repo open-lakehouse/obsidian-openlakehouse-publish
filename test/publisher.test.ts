@@ -341,6 +341,20 @@ describe("Publisher", () => {
           .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 7/);
       });
 
+      it("counts the lines of removed comments in json-ld errors (Q2 r1 #3)", async () => {
+        const comment = ["%% one", "two", "three", "four", "five %%"];
+        // the block starts on file line 9 (line 5 of the comment-free text)
+        const invalid = ["# Title", "", ...comment, "", fence(null, "{bad")].join("\n");
+        await expect(publisher.generateMarkdown(note(invalid)))
+          .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 9:/);
+        const nested = ["# Title", "", ...comment, "", "> " + fence(data).split("\n").join("\n> ")].join("\n");
+        await expect(publisher.generateMarkdown(note(nested)))
+          .to.be.rejectedWith(PublishError, /json-ld block on line 9 must be at the top level/);
+        const withFrontmatter = ["---", "a: 1", "---", "# Title", "", ...comment, "", fence(null, "{bad")].join("\n");
+        await expect(publisher.generateMarkdown(note(withFrontmatter, { a: 1 })))
+          .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 12:/);
+      });
+
       it("fails the publish on a block before the title heading, which the preamble removal would drop (T-091)", async () => {
         await expect(publisher.generateMarkdown(note([fence(data), "", "# Title", "", "Body"].join("\n"))))
           .to.be.rejectedWith(PublishError, /json-ld block on line 1 is not published/);
@@ -408,6 +422,22 @@ describe("Publisher", () => {
         ["backslash and an empty template literal", ["# T", "", "a \\{1+`` }`` b"], "a \\{1+`` }`` b"],
         // An indented line that a removed comment leaves after a paragraph: MDX reads it as prose
         ["indented line after a removed comment", ["# T", "", "para %% x", "%%", "    {7+7} <b>z</b>"], null],
+        // A prose line that starts with import or export is ESM to MDX and runs when the site builds (T-091 r2)
+        [
+          "import and export lines",
+          ["# T", "", "export const a = 1", "", "para", "import x from 'y'", "", "exports {e}", "", "```js", "export {z}", "```"],
+          "&#x65;xport const a = 1\n\npara\n&#x69;mport x from 'y'\n\nexports \\{e\\}\n\n```js\nexport {z}\n```",
+        ],
+        // Escaping the `<` lets the GFM URL run on over `&lt;b>`; nothing may run and the publish must not fail
+        ["www URL followed by a tag", ["# T", "", "see www.x.com/{7+7}<b>q</b> ok"], "see www.x.com/{7+7}&lt;b>q&lt;/b> ok"],
+        // N2-D (known limit): Obsidian reads this fence as part of the HTML block, so no script is made; MDX reads it
+        // as code, so it is shown as a code block and nothing in it runs
+        [
+          "json-ld fence right after an HTML line (N2-D)",
+          ["# T", "", "<div>", "```json-ld", '{"a": "{7+7}"}', "```"],
+          '&lt;div>\n```json-ld\n{"a": "{7+7}"}\n```',
+        ],
+        ["a comment that leaves an export line", ["# T", "", "%% x %%export default function () { return 1 }"], null],
       ];
       for (const [name, lines, expected] of cases) {
         it(name, async () => {
@@ -450,9 +480,65 @@ describe("Publisher", () => {
         await compileMdx(out);
       });
 
-      it("refuses a note with the private-use characters it uses as placeholders", async () => {
-        await expect(publisher.generateMarkdown(note("# T\n\na \uE0000\uE001 b")))
-          .to.be.rejectedWith(PublishError, /U\+E000 or U\+E001/);
+      it("keeps private-use characters the note uses, and its placeholders do not collide with them (Q2 r1 #6)", async () => {
+        const file = note("# T\n\na \uE0000\uE001 ![[pic.png]] \uE0020\uE003 {b}\n\n```\n\uE000\n```");
+        app.metadataCache.setLinkTarget("pic.png", file.path, image("pic.png"));
+        const out = await publisher.generateMarkdown(file);
+        expect(out).to.equal('a \uE0000\uE001 <img src={img0} alt="pic" /> \uE0020\uE003 \\{b\\}\n\n```\n\uE000\n```');
+        expect(await foreignMdxNodes(out)).to.deep.equal([]);
+      });
+
+      // Q2 r1 #1: MDX has no indented code, so a fence with any indent is a fence, and one indented 4+ spaces
+      // interrupts a paragraph. Escaping must pair fences as MDX does, not as CommonMark does.
+      for (const [name, opener] of [
+        ["4-space backtick fence", "    ```"],
+        ["5-space tilde fence", "     ~~~"],
+        ["tab-indented fence", "\t```"],
+      ]) {
+        const closer = opener.trim()[0].repeat(3);
+        for (const blank of [false, true]) {
+          it(`${name} after a paragraph${blank ? " and a blank line" : ""} (Q2 r1 #1)`, async () => {
+            const lines = ["# T", "", "para", ...(blank ? [""] : []), opener, "text", closer, "{7+7}", "<script>alert(1)</script>", closer];
+            const out = await publisher.generateMarkdown(note(lines.join("\n")));
+            if (!blank) {
+              // MDX: the indented fence holds `text`, so the next two lines are prose and the last fence opens code
+              const ws = opener.replace(/[`~]+$/, "");
+              const f = opener.trim();
+              expect(out).to.equal(`para\n${ws}${f}\ntext\n${f}\n\\{7+7\\}\n&lt;script>alert(1)&lt;/script>\n${f}`);
+            }
+            // With a blank line, Obsidian reads the indented fence as indented code, which is fenced first, so the
+            // braces end up inside code; either way nothing may run.
+            expect(await foreignMdxNodes(out)).to.deep.equal([]);
+            await compileMdx(out);
+          });
+        }
+      }
+
+      // Q2 r1 #2: an HTML line before a fence is a paragraph in MDX, so the fence is code and keeps its braces
+      for (const [name, lines, expected] of [
+        ["fence right after a <div> line", ["# T", "", "<div>", "```js", "const a = {b: 1};", "```"], "&lt;div>\n```js\nconst a = {b: 1};\n```"],
+        [
+          "fence after <details> and <summary>",
+          ["# T", "", "<details>", "<summary>Show {x}</summary>", "```sh", "echo ${HOME} <in", "```", "</details>"],
+          "&lt;details>\n&lt;summary>Show \\{x\\}&lt;/summary>\n```sh\necho ${HOME} <in\n```\n&lt;/details>",
+        ],
+        // MDX has no HTML, so the backtick in the attribute opens a code span that holds `{a}`: it stays as written
+        ["inline code after a tag holding a backtick", ["# T", "", '<b title="`">x {a} `y`'], '&lt;b title="`">x {a} `y`'],
+      ] as [string, string[], string][]) {
+        it(`${name} (Q2 r1 #2)`, async () => {
+          const out = await publisher.generateMarkdown(note(lines.join("\n")));
+          expect(out).to.equal(expected);
+          expect(await foreignMdxNodes(out)).to.deep.equal([]);
+          await compileMdx(out);
+        });
+      }
+
+      it("escapes link text, embed text and callout titles once (Q2 r1 #4)", async () => {
+        const file = note("# T\n\n> [!tip] a {b}\n> c {d}\n\n[[Other|x {e}]] and [[Other]]\n\n![[Doc {f}]]");
+        const out = await publisher.generateMarkdown(file);
+        expect(out).to.equal("> **a \\{b\\}**\n> c \\{d\\}\n\nx \\{e\\} and Other\n\nDoc \\{f\\}");
+        expect(await foreignMdxNodes(out)).to.deep.equal([]);
+        await compileMdx(out);
       });
     });
 

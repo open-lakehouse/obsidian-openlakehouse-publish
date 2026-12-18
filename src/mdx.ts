@@ -145,6 +145,8 @@ export type CommentFreeText = {
   mapRange: (from: number, to: number) => Range | undefined;
   /** Maps an offset in the original text to the comment-free text */
   mapOffset: (offset: number) => number;
+  /** Maps an offset in the comment-free text back to the original text */
+  originalOffset: (offset: number) => number;
   /** The removed comments, as ranges of the original text */
   removed: Range[];
 };
@@ -208,7 +210,9 @@ export const removeComments = (text: string, start: number): CommentFreeText => 
     const removedInside = t - keptBefore[t] - (f - keptBefore[f]);
     return removedInside > 0 ? undefined : { from: keptBefore[f], to: keptBefore[t] };
   };
-  return { text: current, mapRange, mapOffset, removed };
+  const originalOffset = (offset: number) =>
+    offset >= 0 && offset < origin.length ? origin[offset] : offset < 0 ? 0 : text.length;
+  return { text: current, mapRange, mapOffset, originalOffset, removed };
 };
 
 /** Number of backslashes right before `offset` that are not protected */
@@ -220,40 +224,68 @@ const escapingBackslashes = (text: string, offset: number, isProtected: Uint8Arr
   return n;
 };
 
+/** The code, link destinations and other ranges MDX leaves alone, parsed with MDX's own rules */
+const mdxProtected = (text: string) => {
+  const analysis = analyzeMarkdown(text, 0, { mdx: true });
+  const ranges = analysis.protectedRanges;
+  const isProtected = new Uint8Array(text.length);
+  for (const r of ranges) {
+    isProtected.fill(1, r.from, r.to);
+  }
+  return { code: analysis.codeRanges, isProtected };
+};
+
+/** The `{`, `}` and `<` that MDX would read as an expression or JSX */
+const proseEscapes = (text: string, isProtected: Uint8Array) => {
+  const escapes: ReplaceInstruction[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (
+      (c === "{" || c === "}" || c === "<") &&
+      !isProtected[i] &&
+      escapingBackslashes(text, i, isProtected) % 2 === 0
+    ) {
+      escapes.push({ from: i, to: i + 1, replaceString: escapeMdxText(c) });
+    }
+  }
+  // A prose line that starts with `import` or `export` is ESM to MDX, and runs when the site builds (T-091 r2).
+  // Its first letter becomes a character reference, which reads the same and is never ESM.
+  const esm = /^(?:import|export)(?![\w$])/gm;
+  for (let match; (match = esm.exec(text)); ) {
+    if (!isProtected[match.index]) {
+      escapes.push({ from: match.index, to: match.index + 1, replaceString: `&#x${text.charCodeAt(match.index).toString(16)};` });
+    }
+  }
+  return escapes;
+};
+
 /**
  * Escapes `{`, `}` and `<` wherever MDX would read them as an expression or
  * JSX, judged by parsing the text that is actually emitted (T-091).
  *
- * - Code and link destinations are left alone, but indented code is not: MDX
- *   has no indented code (it was fenced before this runs).
+ * - The parse uses MDX's rules, not Obsidian's (T-091 r2): no indented code,
+ *   no HTML, no autolinks, and a fence can have any indent. So code is
+ *   protected exactly where MDX reads code, and nowhere else.
+ * - Code and link destinations are left alone.
  * - A character after an odd number of backslashes is already escaped.
- * - Escaping `<` can change how the line parses (an HTML tag that held a
- *   backtick is gone, so the backticks pair differently), so the text is
- *   parsed again until a pass finds nothing left to escape.
+ * - With HTML off, `<` opens nothing in the parse, so escaping cannot change
+ *   the code (a GFM `www.` URL can grow over an escape; that is harmless).
+ *   The result is parsed again to prove it: if its code is not the same code,
+ *   or anything is left to escape, the publish fails.
  */
 export const escapeMdxProse = (text: string): string => {
-  for (let pass = 0; pass < 100; pass++) {
-    const isProtected = new Uint8Array(text.length);
-    for (const r of analyzeMarkdown(text, 0).mdxProtectedRanges) {
-      isProtected.fill(1, r.from, r.to);
-    }
-    const escapes: ReplaceInstruction[] = [];
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i];
-      if (
-        (c === "{" || c === "}" || c === "<") &&
-        !isProtected[i] &&
-        escapingBackslashes(text, i, isProtected) % 2 === 0
-      ) {
-        escapes.push({ from: i, to: i + 1, replaceString: escapeMdxText(c) });
-      }
-    }
-    if (!escapes.length) {
-      return text;
-    }
-    text = applyReplaceInstructions(escapes, text);
+  const before = mdxProtected(text);
+  const escaped = applyReplaceInstructions(proseEscapes(text, before.isProtected), text);
+  const after = mdxProtected(escaped);
+  const same =
+    after.code.length === before.code.length &&
+    after.code.every(
+      (r, i) => escaped.substring(r.from, r.to) === text.substring(before.code[i].from, before.code[i].to),
+    );
+  if (!same || proseEscapes(escaped, after.isProtected).length) {
+    throw new Error("MDX escaping changed how the text parses; the note cannot be published safely");
   }
-  throw new Error("MDX escaping did not settle after 100 passes");
+  return escaped;
 };
 
 const capitalize = (s: string) =>
@@ -278,7 +310,8 @@ export const calloutInstructions = (
       continue;
     }
     const [whole, prefix, type, title] = match;
-    const heading = title.trim() ? escapeMdxText(title.trim()) : capitalize(type);
+    // Not escaped here: escapeMdxProse escapes the emitted text once (T-091 r2)
+    const heading = title.trim() ? title.trim() : capitalize(type);
     result.push({
       from: match.index,
       to: match.index + whole.length,
@@ -359,6 +392,7 @@ export const deriveExcerpt = (mdxBody: string, maxLength = 160) => {
     .replace(/[*_`~]/g, "")
     .replace(/\\([{}])/g, "$1")
     .replace(/&lt;/g, "<")
+    .replace(/&#x(69|65);/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\s+/g, " ")
     .trim();
   if (text.length <= maxLength) {
