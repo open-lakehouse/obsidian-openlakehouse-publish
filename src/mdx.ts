@@ -96,25 +96,17 @@ export const commentInstructions = (
   codeRanges: Range[],
 ): ReplaceInstruction[] => {
   const result: ReplaceInstruction[] = [];
-  const open = /%%|<!--/g;
-  open.lastIndex = start;
+  const re = /%%[\s\S]*?%%|<!--[\s\S]*?-->/g;
+  re.lastIndex = start;
   let match: RegExpExecArray | null;
-  while ((match = open.exec(text))) {
+  while ((match = re.exec(text))) {
     if (inRanges(codeRanges, match.index)) {
-      continue; // a marker in code is code
+      // Restart just after the opening marker so that a real comment after
+      // the code span is still found.
+      re.lastIndex = match.index + 2;
+      continue;
     }
-    // The comment ends at the first closing marker outside code, as Obsidian reads it: one inside a code block
-    // would leave the rest of that block, unfenced, in the output.
-    const close = match[0] === "%%" ? "%%" : "-->";
-    let at = text.indexOf(close, match.index + match[0].length);
-    while (at >= 0 && inRanges(codeRanges, at)) {
-      at = text.indexOf(close, at + 1);
-    }
-    if (at < 0) {
-      continue; // unterminated: left as prose (escaped)
-    }
-    const to = at + close.length;
-    open.lastIndex = to;
+    const to = match.index + match[0].length;
     let from = match.index;
     if (to === text.length || text[to] === "\n") {
       // Don't leave trailing whitespace (it could become a hard line break)

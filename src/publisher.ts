@@ -365,7 +365,8 @@ export default class Publisher<TFile extends { path: string }> {
     }
     const jsonLd: ReplaceInstruction[] = analysis.jsonLd.map(({ from, to, value, line }) => {
       try {
-        return { from, to, replaceString: jsonLdScript(JSON.parse(value)) };
+        // Blank lines around it: a fence can interrupt a paragraph, but MDX would make a bare element part of it.
+        return { from, to, replaceString: `\n\n${jsonLdScript(JSON.parse(value))}\n\n` };
       } catch (e) {
         throw new PublishError(`Invalid JSON in the json-ld block on line ${line}: ${(e as Error).message}`);
       }
@@ -490,7 +491,7 @@ export default class Publisher<TFile extends { path: string }> {
     const excerpt =
       isString(excerptValue) && excerptValue.trim()
         ? excerptValue.trim()
-        : deriveExcerpt(body);
+        : deriveExcerpt(body.replace(/^<script type="application\/ld\+json" [^\n]*\/>$/gm, "")); // structured data is not prose
     if (excerpt) {
       entries.push(["excerpt", excerpt]);
     }

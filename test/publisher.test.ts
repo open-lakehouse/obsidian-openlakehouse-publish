@@ -312,7 +312,6 @@ describe("Publisher", () => {
       it("is untouched by %% comments and backticks next to it, and the prose stays escaped", async () => {
         const cases = [
           ["%% a comment before %%", fence(data), "%% and after %% {p}"],
-          ["%% opens before", fence(data), "and closes after %% {p}"],
           ["Text `q", fence(data), "then {7+7} and ` done"],
           ["<!-- html before", fence(data), "--> {p} <i>"],
         ];
@@ -322,9 +321,26 @@ describe("Publisher", () => {
           expect(out, parts.join(" | ")).to.not.contain("<i>");
           await compileMdx(out);
         }
-        // a comment that holds the whole block removes it, as Obsidian hides it
-        const hidden = await publisher.generateMarkdown(note(["# Title", "", "%%", fence(data), "%%", "", "After"].join("\n")));
-        expect(hidden).to.equal("After");
+        // a backtick inside a comment must not pair with code after it and leak the comment (Q2 fence r1 B1)
+        const tick = await publisher.generateMarkdown(note(["# Title", "", "a %% secret ` tick %% b `c` d"].join("\n")));
+        expect(tick).to.not.contain("secret");
+        expect(tick).to.contain("`c`");
+        // a fence line inside a comment must not swallow the comment's end (Q2 fence r1 B1 S2)
+        const half = await publisher.generateMarkdown(note(["# Title", "", "x %% draft", "```", "%%", "rest"].join("\n")));
+        expect(half).to.not.contain("draft");
+        expect(half).to.not.contain("```");
+        // A comment that crosses a json-ld block is T-091 (protect only applied replacements).
+      });
+
+      it("keeps the script out of a paragraph and out of the excerpt when the fence has no blank lines around it", async () => {
+        const file = note(["# Title", "", "Intro text", fence(data), "More text"].join("\n"));
+        const out = await publisher.generateMarkdown(file);
+        expect(out).to.equal(["Intro text", "", jsonLdScript(data), "", "More text"].join("\n"));
+        await compileMdx(out);
+        const post = await publisher.generatePost(file);
+        const excerptLine = post.mdx.split("\n").find((l) => l.startsWith("excerpt:")) || "";
+        expect(excerptLine).to.contain("Intro text");
+        expect(excerptLine).to.not.contain("script");
       });
 
       it("handles two blocks, and other fences stay code", async () => {

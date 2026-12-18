@@ -156,7 +156,7 @@ bookkeeping keys, …) is left out of the post.
   (it has `ol-path`), and plain text otherwise. Embeds of other notes are
   treated the same way.
 - **Comments:** `%%Obsidian comments%%` and `<!-- HTML comments -->` are
-  removed. A marker inside code does not open or close a comment.
+  removed.
 - **Structured data:** write JSON-LD (for example a FAQPage) as a fenced
   block at the top level of the note:
 
