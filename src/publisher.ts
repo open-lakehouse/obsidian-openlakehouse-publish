@@ -21,6 +21,7 @@ import {
   deriveExcerpt,
   escapeInstructions,
   escapeMdxText,
+  jsonLdScript,
   safeFileName,
   slugify,
   toYamlFrontmatter,
@@ -355,6 +356,21 @@ export default class Publisher<TFile extends { path: string }> {
     const bodyStart = fmInfo.exists ? fmInfo.contentStart : 0;
     const analysis = analyzeMarkdown(text, bodyStart);
     const { codeRanges } = analysis;
+    // Structured data (T-013): a top-level ```json-ld block becomes one controlled script element. Its body must be
+    // valid JSON; anything else fails the publish rather than shipping a page without its schema.
+    if (analysis.nestedJsonLd.length) {
+      throw new PublishError(
+        `json-ld block on line ${analysis.nestedJsonLd[0].line} must be at the top level, not inside a list, quote or callout`,
+      );
+    }
+    const jsonLd: ReplaceInstruction[] = analysis.jsonLd.map(({ from, to, value, line }) => {
+      try {
+        // Blank lines around it: a fence can interrupt a paragraph, but MDX would make a bare element part of it.
+        return { from, to, replaceString: `\n\n${jsonLdScript(JSON.parse(value))}\n\n` };
+      } catch (e) {
+        throw new PublishError(`Invalid JSON in the json-ld block on line ${line}: ${(e as Error).message}`);
+      }
+    });
 
     const { h1 } = this.generateTitle(file);
     const structural: ReplaceInstruction[] = [
@@ -370,6 +386,7 @@ export default class Publisher<TFile extends { path: string }> {
     );
     const instructions = [
       ...structural,
+      ...jsonLd,
       ...commentInstructions(text, bodyStart, codeRanges),
       ...this.processLinks(file, metadata),
       ...imageInstructions,
@@ -474,7 +491,7 @@ export default class Publisher<TFile extends { path: string }> {
     const excerpt =
       isString(excerptValue) && excerptValue.trim()
         ? excerptValue.trim()
-        : deriveExcerpt(body);
+        : deriveExcerpt(body.replace(/^<script type="application\/ld\+json" [^\n]*\/>$/gm, "")); // structured data is not prose
     if (excerpt) {
       entries.push(["excerpt", excerpt]);
     }

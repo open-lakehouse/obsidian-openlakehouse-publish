@@ -53,6 +53,19 @@ export const applyReplaceInstructions = (
 export const findCodeRanges = (text: string, start = 0): Range[] =>
   analyzeMarkdown(text, start).codeRanges;
 
+/**
+ * The script element a ```json-ld block becomes: the parsed data serialized again into one JS string literal, with
+ * `<`, `>`, `&` and the line separators written as \u escapes, so the text can't close the script or open an
+ * expression. Nothing from the note reaches the output except that data.
+ */
+export const jsonLdScript = (data: unknown) => {
+  const json = JSON.stringify(data).replace(
+    /[<>&\u2028\u2029]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ${JSON.stringify(json)} }} />`;
+};
+
 /** Escapes characters that MDX would treat as JSX/expression syntax. */
 export const escapeMdxText = (text: string) =>
   text.replace(/[{}<]/g, (c) => (c === "<" ? "&lt;" : `\\${c}`));

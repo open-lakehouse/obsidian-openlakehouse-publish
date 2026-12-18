@@ -27,6 +27,10 @@ export type MarkdownAnalysis = {
    */
   instructions: ReplaceInstruction[];
   images: MarkdownImage[];
+  /** Top-level ```json-ld fenced blocks (structured data), with their raw body */
+  jsonLd: { from: number; to: number; value: string; line: number }[];
+  /** ```json-ld blocks that are not at the top level (inside a list, quote or callout) */
+  nestedJsonLd: { line: number }[];
 };
 
 const FENCE_START = /^ {0,3}(`{3,}|~{3,})/;
@@ -74,6 +78,8 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
     protectedRanges: [],
     instructions: [],
     images: [],
+    jsonLd: [],
+    nestedJsonLd: [],
   };
   const protect = (from: number, to: number) => {
     if (to > from) {
@@ -81,7 +87,7 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
     }
   };
 
-  const visit = (node: Nodes) => {
+  const visit = (node: Nodes, depth = 0) => {
     const pos = node.position;
     const from = pos?.start.offset !== undefined ? pos.start.offset + start : -1;
     const to = pos?.end.offset !== undefined ? pos.end.offset + start : -1;
@@ -91,6 +97,15 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
         case "code": {
           result.codeRanges.push({ from, to });
           protect(from, to);
+          if (node.lang?.toLowerCase() === "json-ld" && FENCE_START.test(raw)) {
+            const line = pos?.start.line ?? 0;
+            if (depth === 1) {
+              result.jsonLd.push({ from, to, value: node.value, line });
+            } else {
+              result.nestedJsonLd.push({ line });
+            }
+            return;
+          }
           if (!FENCE_START.test(raw)) {
             // Indented code: MDX would parse it as prose, so fence it. Lines
             // after the first need the container prefix (list indent, `> `).
@@ -148,7 +163,7 @@ export const analyzeMarkdown = (text: string, start = 0): MarkdownAnalysis => {
     }
     if ("children" in node) {
       for (const child of (node as Parents).children) {
-        visit(child);
+        visit(child, depth + 1);
       }
     }
   };

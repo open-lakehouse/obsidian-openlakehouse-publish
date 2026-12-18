@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import sinon, { match } from "sinon";
 import { CachedMetadata } from "src/interfaces";
-import Publisher from "src/publisher";
+import Publisher, { PublishError } from "src/publisher";
 import GitHubGateway, { parseRepo } from "src/github-gateway";
 import {
   createGatewayStubWithDefaults,
@@ -15,6 +15,7 @@ import {
 } from "./fakes";
 import { FakeGitHub } from "./fake-github";
 import { compileMdx } from "./mdx-compile";
+import { jsonLdScript } from "src/mdx";
 
 const TARGET = "open-lakehouse/openlakehouse-io";
 
@@ -273,6 +274,86 @@ describe("Publisher", () => {
   });
 
   describe("Body transformation", () => {
+    describe("json-ld blocks", () => {
+      const data = {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        mainEntity: [{ "@type": "Question", name: "Is {a} < b? </script><b>x</b> %%c%% `q`", acceptedAnswer: { text: "Yes ${x}" } }],
+      };
+      const fence = (d: unknown, raw?: string) => ["```json-ld", raw ?? JSON.stringify(d, null, 2), "```"].join("\n");
+      const scriptOf = (out: string) => {
+        const m = /<script type="application\/ld\+json" dangerouslySetInnerHTML=\{\{ __html: ("(?:[^"\\]|\\.)*") \}\} \/>/g;
+        return [...out.matchAll(m)].map((x) => JSON.parse(JSON.parse(x[1])));
+      };
+
+      it("turns a valid block into one script with the parsed data, and the result compiles", async () => {
+        const out = await publisher.generateMarkdown(note(["# Title", "", "Prose {a} < b", "", fence(data), "", "End {z}"].join("\n")));
+        expect(out).to.equal(["Prose \\{a\\} &lt; b", "", jsonLdScript(data), "", "End \\{z\\}"].join("\n"));
+        expect(out).to.not.match(/<\/script|<b>/);
+        expect(scriptOf(out)).to.deep.equal([data]);
+        await compileMdx(out);
+      });
+
+      it("fails the publish on invalid JSON", async () => {
+        for (const raw of ['{"a": 1,}', "{a: 1}", "", '{"a": {x}}']) {
+          await expect(publisher.generateMarkdown(note(["# Title", "", fence(null, raw)].join("\n"))), raw)
+            .to.be.rejectedWith(PublishError, /Invalid JSON in the json-ld block on line 3/);
+        }
+      });
+
+      it("fails the publish on a block inside a list, quote or callout", async () => {
+        for (const wrap of ["- item\n\n  ", "> ", "> [!note]\n> "]) {
+          const body = fence(data).split("\n").map((l, i) => (i === 0 ? wrap + l : wrap.split("\n").pop() + l)).join("\n");
+          await expect(publisher.generateMarkdown(note(["# Title", "", body].join("\n"))), wrap)
+            .to.be.rejectedWith(PublishError, /must be at the top level/);
+        }
+      });
+
+      it("is untouched by %% comments and backticks next to it, and the prose stays escaped", async () => {
+        const cases = [
+          ["%% a comment before %%", fence(data), "%% and after %% {p}"],
+          ["Text `q", fence(data), "then {7+7} and ` done"],
+          ["<!-- html before", fence(data), "--> {p} <i>"],
+        ];
+        for (const parts of cases) {
+          const out = await publisher.generateMarkdown(note(["# Title", "", ...parts.flatMap((x) => [x, ""])].join("\n")));
+          expect(out, parts.join(" | ")).to.not.match(/(^|[^\\])\{(7\+7|p)\}/);
+          expect(out, parts.join(" | ")).to.not.contain("<i>");
+          await compileMdx(out);
+        }
+        // a backtick inside a comment must not pair with code after it and leak the comment (Q2 fence r1 B1)
+        const tick = await publisher.generateMarkdown(note(["# Title", "", "a %% secret ` tick %% b `c` d"].join("\n")));
+        expect(tick).to.not.contain("secret");
+        expect(tick).to.contain("`c`");
+        // a fence line inside a comment must not swallow the comment's end (Q2 fence r1 B1 S2)
+        const half = await publisher.generateMarkdown(note(["# Title", "", "x %% draft", "```", "%%", "rest"].join("\n")));
+        expect(half).to.not.contain("draft");
+        expect(half).to.not.contain("```");
+        // A comment that crosses a json-ld block is T-091 (protect only applied replacements).
+      });
+
+      it("keeps the script out of a paragraph and out of the excerpt when the fence has no blank lines around it", async () => {
+        const file = note(["# Title", "", "Intro text", fence(data), "More text"].join("\n"));
+        const out = await publisher.generateMarkdown(file);
+        expect(out).to.equal(["Intro text", "", jsonLdScript(data), "", "More text"].join("\n"));
+        await compileMdx(out);
+        const post = await publisher.generatePost(file);
+        const excerptLine = post.mdx.split("\n").find((l) => l.startsWith("excerpt:")) || "";
+        expect(excerptLine).to.contain("Intro text");
+        expect(excerptLine).to.not.contain("script");
+      });
+
+      it("handles two blocks, and other fences stay code", async () => {
+        const other = { "@type": "HowTo", name: "b" };
+        const out = await publisher.generateMarkdown(
+          note(["# Title", "", fence(data), "", "Middle {m}", "", fence(other), "", "```json", '{"x": "{y}"}', "```"].join("\n")),
+        );
+        expect(scriptOf(out)).to.deep.equal([data, other]);
+        expect(out).to.contain('```json\n{"x": "{y}"}\n```');
+        await compileMdx(out);
+      });
+    });
+
     it("strips comments, converts callouts, rewrites autolinks and escapes MDX", async () => {
       const file = note(
         [
